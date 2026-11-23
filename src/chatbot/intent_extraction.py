@@ -87,18 +87,27 @@ Rules:
    {"queryType": "unsupported", "reason": "<one short sentence>"}.
 13. relationship: source is the stereotype the question starts from, target is the
    stereotype whose objects the user wants returned. Rules 9 and 11 apply to both.
+   Other stereotypes the user wants to see alongside them ("and their data", "with
+   their use case", "and the associated X") go in "include", not in target, even when
+   they are not between source and target. They are shown when linked and left empty
+   when not, so no row is lost. "Show the SREQs of USTP7 and their data" -> source
+   USTP, target SREQ, "include": [{"stereotype": "DATA"}].
 14. relationship filters: every filter must have "on": the stereotype code it applies
    to. It is usually the source or the target, but it can be a stereotype between
    them when the question puts the words on it (e.g. "through user steps that mention
    birth" -> "on": "USTP"). A filter with no "attribute" searches the description of
    the "on" stereotype. A filter's "on" never goes into via.
-15. via: fill it only and only if the question explicitly asks for the result to go
-   through a specific stereotype (e.g. "through its steps", "via SREQ"). In every other
-   case leave it out, including when the stereotype is only the source, the target,
-   or in a filter, or when the question says the route should NOT go through it.
-   If the user asks to go through an object type that is not in the list below,
-   write "UNSUPPORTED" in via.
+15. via: almost always leave it out. Fill it only when the user explicitly asks for
+   the route itself to go a certain way, with words like "via SREQ" or "by way of its
+   steps". Never put the source or the target in via. Never put a stereotype in via
+   because it is in a filter or an include: "through steps that mention X" or "linked
+   through requirements that say Y" describe a filter, not a route. Leave via out when
+   the question says the route should NOT go through a stereotype.
+   If the user asks to go via an object type that is not in the list below, write
+   "UNSUPPORTED" in via.
    "Which SREQs realize USTP7?" -> leave via out.
+   "Which data elements are linked to UC45 through use case steps that mention 'birth'?"
+   -> filter on USTP, leave via out.
    "Which data does UC45 use, via its steps?" -> "via": ["USTP"].
    "Which data does UC45 use, not through its steps?" -> leave via out."""
 

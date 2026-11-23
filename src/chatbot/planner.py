@@ -15,7 +15,12 @@ the graph or invents a route.
   2. If the route is walked backwards, reverse the order of its steps.
   3. Walk the steps from the source. At each step the current stereotype is either
      the relationship's stored Start (walk forward) or its stored End (walk backward).
-  4. Check every filter's and include's stereotype is on the route exactly once.
+  4. Check every filter's stereotype is on the route exactly once.
+  5. Place every include that is not on the route: after the target (the default
+     route target -> include touches the route only at the target) or before the
+     source (likewise from the source). The includes at each end must form one line,
+     and the whole line (before + route + after) must itself be an approved route.
+     These extension hops are LEFT-joined by the SQL builder.
      Filters and includes never change which route is chosen: only source, target
      and via do.
 
@@ -55,27 +60,42 @@ class Plan:
     """
     path: CanonicalPath
     reversed: bool
-    hops: tuple[Hop, ...]
+    hops: tuple[Hop, ...]  # the route, source -> target: INNER joins
+    before: tuple[Hop, ...] = ()  # walked outward from the source, for includes before it: LEFT joins
+    after: tuple[Hop, ...] = ()  # walked outward from the target, for includes after it: LEFT joins
 
     @property
     def stereotypes(self) -> tuple[Stereotype, ...]:
         """Every stereotype along the route, in walking order, e.g. (DATA, SREQ, USTP, UC)."""
         return (self.hops[0].from_stereotype,) + tuple(h.to_stereotype for h in self.hops)
 
+    @property
+    def line(self) -> tuple[Stereotype, ...]:
+        """The route with its extensions, outer end to outer end, e.g. (UC, USTP, SREQ, DATA).
+
+        This is the order of the result columns. The before-part is walked outward from
+        the source, so it is reversed here.
+        """
+        before = tuple(h.to_stereotype for h in reversed(self.before))
+        return before + self.stereotypes + tuple(h.to_stereotype for h in self.after)
+
 
 def plan_route(intent: RelationshipIntent, metadata: Metadata) -> Plan:
     """Choose the route for a relationship intent and work out the direction of every hop.
 
     Raises RouteError when no approved route fits, when 'via' leaves several routes
-    and none of them is the default, or when a filter's or include's stereotype is not
-    on the route (or is on it twice, so it's unclear which one is meant).
+    and none of them is the default, or when a filter's stereotype is not
+    on the route (or is on it twice, so it's unclear which one is meant), or when an
+    include can't be placed on one approved line with the route.
     """
     source, target = intent.source.code, intent.target.code
     path, is_reversed = _choose_path(source, target, intent.via, metadata)
     steps = tuple(reversed(path.steps)) if is_reversed else path.steps
     plan = Plan(path=path, reversed=is_reversed, hops=_hops(source, steps, metadata))
     _check_filters_on_route(intent, plan)
-    _check_includes_on_route(intent, plan)
+    before, after = _extensions(intent, plan, metadata)
+    plan = Plan(path=path, reversed=is_reversed, hops=plan.hops, before=before, after=after)
+    _check_line(intent, plan, metadata)
     return plan
 
 
@@ -85,6 +105,12 @@ def _check_filters_on_route(intent: RelationshipIntent, plan: Plan) -> None:
     route = " -> ".join(codes)
     for i, rf in enumerate(intent.filters):
         count = codes.count(rf.stereotype.code)
+        if count == 0 and rf.stereotype.code in {inc.stereotype.code for inc in intent.include}:
+            # TODO(include, step 7): filters on included stereotypes, in the LEFT join's ON clause.
+            raise RouteError(
+                f"filters[{i}] is on {rf.stereotype.code}, which is shown with 'include' outside the route "
+                f"({route}). Filters on included stereotypes are not supported yet."
+            )
         if count == 0:
             raise RouteError(
                 f"filters[{i}] is on {rf.stereotype.code}, but the route from {intent.source.code} "
@@ -97,26 +123,84 @@ def _check_filters_on_route(intent: RelationshipIntent, plan: Plan) -> None:
             )
 
 
-def _check_includes_on_route(intent: RelationshipIntent, plan: Plan) -> None:
-    """Every included stereotype must appear on the route exactly once.
+# ---------------------------------------------------------------- includes off the route
 
-    TODO(include, step 6): an include off the route will extend it with LEFT joins.
+
+def _extensions(intent: RelationshipIntent, plan: Plan, metadata: Metadata) -> tuple[tuple[Hop, ...], tuple[Hop, ...]]:
+    """Place the includes that are not on the route; return the (before, after) hops.
+
+    For each such include, the default route from the target to it is tried first: if
+    it touches the route only at the target, the include goes after the target.
+    Otherwise the same from the source. The includes at one end must lie on one line
+    from that end (the longest extension contains every shorter one).
     """
-    codes = [s.code for s in plan.stereotypes]
-    route = " -> ".join(codes)
+    route = [s.code for s in plan.stereotypes]
+    source, target = route[0], route[-1]
+    after: list[tuple[list[str], tuple[str, ...]]] = []  # (codes from the target outward, steps)
+    before: list[tuple[list[str], tuple[str, ...]]] = []
     for i, inc in enumerate(intent.include):
         code = inc.stereotype.code
-        count = codes.count(code)
-        if count == 0:
+        if code in route:
+            continue  # on the route: only adds columns
+        placed = False
+        for end, bucket in ((target, after), (source, before)):
+            walk = _walk_default(end, code, metadata)
+            if walk is not None and not set(walk[0][1:]) & set(route):
+                bucket.append(walk)
+                placed = True
+                break
+        if not placed:
+            reachable = _walk_default(target, code, metadata) or _walk_default(source, code, metadata)
+            why = ("it would branch off the middle of the route" if reachable
+                   else f"there is no approved route to {code}")
             raise RouteError(
-                f"include[{i}] is {code}, but the route from {intent.source.code} to {intent.target.code} "
-                f"({route}) doesn't pass through {code}. Showing stereotypes off the route is not supported yet."
+                f"include[{i}] is {code}, but it can't be shown with the route {' -> '.join(route)}: {why}."
             )
+    return (_one_line(before, source, metadata, "before the source"),
+            _one_line(after, target, metadata, "after the target"))
+
+
+def _walk_default(start: str, end: str, metadata: Metadata) -> tuple[list[str], tuple[str, ...]] | None:
+    """The default route between two stereotypes, oriented from start: (codes, steps). None if there is none."""
+    if (start, end) in metadata.default_path:
+        steps = metadata.default_path[(start, end)].steps
+    elif (end, start) in metadata.default_path:
+        steps = tuple(reversed(metadata.default_path[(end, start)].steps))
+    else:
+        return None
+    return [start] + [h.to_stereotype.code for h in _hops(start, steps, metadata)], steps
+
+
+def _one_line(walks: list[tuple[list[str], tuple[str, ...]]], end: str, metadata: Metadata, where: str) -> tuple[Hop, ...]:
+    """Merge the extensions at one end; reject them if they split into different directions."""
+    if not walks:
+        return ()
+    codes, steps = max(walks, key=lambda w: len(w[0]))
+    for other, _ in walks:
+        if codes[:len(other)] != other:
+            raise RouteError(
+                f"The stereotypes shown {where} go different ways ({' -> '.join(codes)} and "
+                f"{' -> '.join(other)}); they must lie on one approved route."
+            )
+    return _hops(end, steps, metadata)
+
+
+def _check_line(intent: RelationshipIntent, plan: Plan, metadata: Metadata) -> None:
+    """The whole line must be one approved route, and every include must be on it exactly once."""
+    codes = [s.code for s in plan.line]
+    shown = " -> ".join(codes)
+    for i, inc in enumerate(intent.include):
+        count = codes.count(inc.stereotype.code)
         if count > 1:
             raise RouteError(
-                f"include[{i}] is {code}, but the route ({route}) passes through {code} {count} times, "
-                "so it's unclear which one is meant."
+                f"include[{i}] is {inc.stereotype.code}, but the route ({shown}) passes through "
+                f"{inc.stereotype.code} {count} times, so it's unclear which one is meant."
             )
+    if not (plan.before or plan.after):
+        return
+    walk = _walk_default(codes[0], codes[-1], metadata)
+    if walk is None or walk[0] != codes:
+        raise RouteError(f"{shown} is not one approved route, so these stereotypes can't be shown together.")
 
 
 # ---------------------------------------------------------------- choosing the route

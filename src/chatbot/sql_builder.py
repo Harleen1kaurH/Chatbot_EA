@@ -119,8 +119,16 @@ def build_relationship_sql(intent: RelationshipIntent, plan: Plan) -> BuiltQuery
         JOIN [t_connector] c1 ON c1.[Start_Object_ID] = s0.[Object_ID] AND c1.[Connector_Type] = 'Dependency'
         JOIN [USTP] s1        ON s1.[Object_ID] = c1.[End_Object_ID]
     Backward swaps Start and End. The Connector_Type condition (the relationship's
-    connectorType) keeps only the links that mean this relationship. Every join is
-    INNER: a row is returned only if it reaches the target.
+    connectorType) keeps only the links that mean this relationship. Every join on the
+    route is INNER: a row is returned only if it reaches the target.
+
+    Includes outside the route (plan.before / plan.after) are LEFT-joined, one hop at a
+    time, with the connector and the view joined together in brackets:
+        LEFT JOIN ([t_connector] c4 JOIN [DATA] s4 ON s4.[Object_ID] = c4.[End_Object_ID])
+               ON c4.[Start_Object_ID] = s3.[Object_ID] AND c4.[Connector_Type] = 'Dependency'
+    so a row is kept with NULLs when nothing of that stereotype is linked, and a
+    connector to some other kind of object can't match on its own. Aliases follow the
+    join order: s0 is the source, then the route, then the before-part, then the after-part.
 
     SELECT lists each stereotype's identifier in route order (UC_TAG, USTP_TAG, ...),
     then the target's other columns (DATA_DESCRIPTION, ...). No DISTINCT: with the
@@ -130,45 +138,68 @@ def build_relationship_sql(intent: RelationshipIntent, plan: Plan) -> BuiltQuery
     its stereotype's position on the route (the planner checked it appears exactly once). ORDER BY is the identifier
     columns in route order; identifiers are unique per stereotype, so the order is stable.
 
-    Columns: TAG for every stereotype on the route, plus DESCRIPTION for the target,
-    then the fields each include asks for, at its stereotype's position (a field
-    already shown is not repeated). Names are <CODE>_<ATTRIBUTE>, e.g. USTP_DESCRIPTION.
-
-    TODO(include, step 6): stereotypes off the route will become LEFT-joined branches.
+    Columns follow the line, outer end to outer end (plan.line): TAG for every
+    stereotype, plus DESCRIPTION for the target, then the fields each include asks for
+    (a field already shown is not repeated). Names are <CODE>_<ATTRIBUTE>, e.g.
+    USTP_DESCRIPTION. ORDER BY is every TAG in that same order.
     """
     params = _Params()
     stereotypes = plan.stereotypes
     last = len(stereotypes) - 1
     aliases = {0: "s0", last: f"s{last}"}
 
-    tags = _unique_names([f"{st.code}_{st.identifier_attribute.name}" for st in stereotypes])
-    included = {inc.stereotype.code: inc.columns for inc in intent.include}
-    select = []
-    for i, st in enumerate(stereotypes):
-        select.append(f"s{i}.{quote_identifier(st.identifier_attribute.column)} AS {tags[i]}")
-        shown = [st.identifier_attribute]
-        if i == last:
-            shown.append(st.description_attribute)
-            select.append(f"s{i}.{quote_identifier(st.description_attribute.column)} AS {st.code}_{st.description_attribute.name}")
-        for attr in included.get(st.code, ()):
-            if attr not in shown:
-                shown.append(attr)
-                select.append(f"s{i}.{quote_identifier(attr.column)} AS {st.code}_{attr.name}")
-
+    # Joins: the route (INNER), then the before-part and the after-part (LEFT, bracketed).
     lines = [f"FROM {quote_identifier(stereotypes[0].view)} s0"]
+    alias_of: list[tuple[object, str]] = [(stereotypes[0], "s0")]  # (stereotype, alias), in join order
     for i, hop in enumerate(plan.hops, start=1):
-        here, there = (CONNECTOR_START, CONNECTOR_END) if hop.direction == FORWARD else (CONNECTOR_END, CONNECTOR_START)
-        prev, nxt = hop.from_stereotype, hop.to_stereotype
+        here, there = _ends(hop)
         lines.append(
             f"JOIN {quote_identifier(CONNECTOR_TABLE)} c{i} "
-            f"ON c{i}.{quote_identifier(here)} = s{i - 1}.{quote_identifier(prev.primary_key_column)} "
+            f"ON c{i}.{quote_identifier(here)} = s{i - 1}.{quote_identifier(hop.from_stereotype.primary_key_column)} "
             # connector_type is checked at startup (letters and spaces only), so it is safe as a literal.
             f"AND c{i}.{quote_identifier(CONNECTOR_TYPE)} = '{hop.relationship.connector_type}'"
         )
         lines.append(
-            f"JOIN {quote_identifier(nxt.view)} s{i} "
-            f"ON s{i}.{quote_identifier(nxt.primary_key_column)} = c{i}.{quote_identifier(there)}"
+            f"JOIN {quote_identifier(hop.to_stereotype.view)} s{i} "
+            f"ON s{i}.{quote_identifier(hop.to_stereotype.primary_key_column)} = c{i}.{quote_identifier(there)}"
         )
+        alias_of.append((hop.to_stereotype, f"s{i}"))
+
+    n = last
+    before_aliases, after_aliases = [], []
+    for hops, start_alias, out in ((plan.before, "s0", before_aliases), (plan.after, f"s{last}", after_aliases)):
+        prev_alias = start_alias
+        for hop in hops:
+            n += 1
+            here, there = _ends(hop)
+            lines.append(
+                f"LEFT JOIN ({quote_identifier(CONNECTOR_TABLE)} c{n} "
+                f"JOIN {quote_identifier(hop.to_stereotype.view)} s{n} "
+                f"ON s{n}.{quote_identifier(hop.to_stereotype.primary_key_column)} = c{n}.{quote_identifier(there)})"
+            )
+            lines.append(
+                f"       ON c{n}.{quote_identifier(here)} = {prev_alias}.{quote_identifier(hop.from_stereotype.primary_key_column)} "
+                f"AND c{n}.{quote_identifier(CONNECTOR_TYPE)} = '{hop.relationship.connector_type}'"
+            )
+            out.append((hop.to_stereotype, f"s{n}"))
+            prev_alias = f"s{n}"
+
+    # Columns in line order: the before-part (outermost first), the route, the after-part.
+    ordered = list(reversed(before_aliases)) + alias_of + after_aliases
+    tags = _unique_names([f"{st.code}_{st.identifier_attribute.name}" for st, _ in ordered])
+    included = {inc.stereotype.code: inc.columns for inc in intent.include}
+    target_alias = f"s{last}"
+    select = []
+    for (st, alias), tag in zip(ordered, tags):
+        select.append(f"{alias}.{quote_identifier(st.identifier_attribute.column)} AS {tag}")
+        shown = [st.identifier_attribute]
+        if alias == target_alias:
+            shown.append(st.description_attribute)
+            select.append(f"{alias}.{quote_identifier(st.description_attribute.column)} AS {st.code}_{st.description_attribute.name}")
+        for attr in included.get(st.code, ()):
+            if attr not in shown:
+                shown.append(attr)
+                select.append(f"{alias}.{quote_identifier(attr.column)} AS {st.code}_{attr.name}")
 
     conditions = []
     if intent.identifier is not None:
@@ -188,6 +219,11 @@ def build_relationship_sql(intent: RelationshipIntent, plan: Plan) -> BuiltQuery
         + f"ORDER BY {', '.join(tags)};"
     )
     return BuiltQuery(sql=sql, params=params.values, readable_sql=_inline(sql, params.values))
+
+
+def _ends(hop) -> tuple[str, str]:
+    """(connector column on the side we come from, connector column on the side we go to) for a hop."""
+    return (CONNECTOR_START, CONNECTOR_END) if hop.direction == FORWARD else (CONNECTOR_END, CONNECTOR_START)
 
 
 def _unique_names(names: list[str]) -> list[str]:

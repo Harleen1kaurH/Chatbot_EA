@@ -312,8 +312,11 @@ def _include(raw: Any, metadata: Metadata) -> tuple[Include, ...]:
     Each stereotype may appear once. "columns" is optional (left out: the description)
     and, when given, a non-empty list of that stereotype's attributes with no repeats.
 
-    TODO(include, steps 6-8): includes off the route (LEFT-joined branches that extend
-    it at either end), filters and anchors on them, and via with include. See the plan
+    An include can be on the route (adds columns) or beyond the source or the target
+    (LEFT-joined); the planner places it.
+
+    TODO(include, steps 7-8): filters and anchors on includes outside the route, and
+    via with include. See the plan
     doc "Relationship Queries: Plan for source, target, include, via and filters".
     Previous version (list of codes, LEFT branches): _to_delete/include_v1_backup_2026-11-05/
     """
