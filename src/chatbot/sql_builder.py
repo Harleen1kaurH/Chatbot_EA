@@ -1,11 +1,16 @@
-"""Build T-SQL from a validated StereotypeSearchIntent. No LLM is involved.
+"""Build T-SQL from a validated intent. No LLM is involved.
 
-What: build_sql() returns a BuiltQuery: parameterized SQL, its parameter values,
-and a readable copy with the values filled in.
+What: two builders, both returning a BuiltQuery: parameterized SQL, its parameter
+values, and a readable copy with the values filled in.
+    build_sql(intent)                       stereotypeSearch: one view
+    build_relationship_sql(intent, plan)    relationship: the planner's route, joined through t_connector
 
 How: names come from the metadata, values become @p1, @p2 ... parameters, and the
 statement is assembled from a fixed template:
     SELECT <columns> FROM <view> WHERE <conditions AND-ed> ORDER BY <identifier>, <primary key>
+For a relationship, each hop of the plan adds two joins (the connector, then the
+next view), and the SELECT lists every stereotype's identifier along the route
+followed by the target's columns; see build_relationship_sql.
 
 Safety rules:
   * View and column names come only from metadata and are always bracket-quoted.
@@ -26,7 +31,15 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .intent import Filter, StereotypeSearchIntent
+from .intent import Filter, RelationshipIntent, StereotypeSearchIntent
+from .planner import FORWARD, Plan
+
+# t_connector holds every link drawn in EA. Its name and columns are the same for every
+# relationship, so they live here rather than in relationships.json.
+CONNECTOR_TABLE = "t_connector"
+CONNECTOR_START = "Start_Object_ID"  # the object the link was drawn from
+CONNECTOR_END = "End_Object_ID"  # the object the link was drawn to
+CONNECTOR_TYPE = "Connector_Type"  # e.g. Dependency; the value to follow comes from relationships.json
 
 
 @dataclass(frozen=True)
@@ -95,9 +108,150 @@ def build_sql(intent: StereotypeSearchIntent) -> BuiltQuery:
     return BuiltQuery(sql=sql, params=params.values, readable_sql=_inline(sql, params.values))
 
 
-def _condition(f: Filter, params: _Params) -> str:
+def build_relationship_sql(intent: RelationshipIntent, plan: Plan) -> BuiltQuery:
+    """Turn a validated relationship intent and its plan into SQL.
+
+    Aliases are by position along the route: s0 is the question's source, s1 the next
+    stereotype, ... sN the target; c1 ... cN are the connectors between them. Position,
+    not stereotype code, so a route could visit the same view twice without a clash.
+
+    Each hop adds two joins. Forward (walking the way the link was drawn):
+        JOIN [t_connector] c1 ON c1.[Start_Object_ID] = s0.[Object_ID] AND c1.[Connector_Type] = 'Dependency'
+        JOIN [USTP] s1        ON s1.[Object_ID] = c1.[End_Object_ID]
+    Backward swaps Start and End. The Connector_Type condition (the relationship's
+    connectorType) keeps only the links that mean this relationship. Every join on the
+    route is INNER: a row is returned only if it reaches the target.
+
+    Includes outside the route (plan.before / plan.after) are LEFT-joined, one hop at a
+    time, with the connector and the view joined together in brackets:
+        LEFT JOIN ([t_connector] c4 JOIN [DATA] s4 ON s4.[Object_ID] = c4.[End_Object_ID])
+               ON c4.[Start_Object_ID] = s3.[Object_ID] AND c4.[Connector_Type] = 'Dependency'
+    so a row is kept with NULLs when nothing of that stereotype is linked, and a
+    connector to some other kind of object can't match on its own. Aliases follow the
+    join order: s0 is the source, then the route, then the before-part, then the after-part.
+
+    Only the stereotypes the question asks for are shown: the source, the target and
+    the includes. Stereotypes the joins only pass through (e.g. USTP and SREQ in
+    "Which data does UC45 use?") are joined but not shown. SELECT DISTINCT: two rows
+    that differ only in a hidden stereotype (UC45 reaches DATA5 through two SREQs)
+    would otherwise look like duplicates. A row means "these objects are linked", not
+    "this is one path". The anchor is matched on the alias of
+    its stereotype (s0 for the source, sN for the target); each filter on the alias of
+    its stereotype's position on the route (the planner checked it appears exactly once). ORDER BY is the identifier
+    columns of the shown stereotypes in line order; identifiers are unique per
+    stereotype, so the order is stable.
+
+    With no target there is no route: FROM is the source and every include is a LEFT
+    join, so the source's objects always appear.
+
+    Columns follow the line, outer end to outer end (plan.line): TAG for every shown
+    stereotype, plus DESCRIPTION for the target (the source when there is no target),
+    then the fields each include asks for (a field already shown is not repeated).
+    Names are <CODE>_<ATTRIBUTE>, e.g. USTP_DESCRIPTION. ORDER BY is every shown TAG in
+    that same order.
+    """
+    params = _Params()
+    stereotypes = plan.stereotypes
+    last = len(stereotypes) - 1
+    aliases = {0: "s0", last: f"s{last}"}
+
+    # Joins: the route (INNER), then the before-part and the after-part (LEFT, bracketed).
+    lines = [f"FROM {quote_identifier(stereotypes[0].view)} s0"]
+    alias_of: list[tuple[object, str]] = [(stereotypes[0], "s0")]  # (stereotype, alias), in join order
+    for i, hop in enumerate(plan.hops, start=1):
+        here, there = _ends(hop)
+        lines.append(
+            f"JOIN {quote_identifier(CONNECTOR_TABLE)} c{i} "
+            f"ON c{i}.{quote_identifier(here)} = s{i - 1}.{quote_identifier(hop.from_stereotype.primary_key_column)} "
+            # connector_type is checked at startup (letters and spaces only), so it is safe as a literal.
+            f"AND c{i}.{quote_identifier(CONNECTOR_TYPE)} = '{hop.relationship.connector_type}'"
+        )
+        lines.append(
+            f"JOIN {quote_identifier(hop.to_stereotype.view)} s{i} "
+            f"ON s{i}.{quote_identifier(hop.to_stereotype.primary_key_column)} = c{i}.{quote_identifier(there)}"
+        )
+        alias_of.append((hop.to_stereotype, f"s{i}"))
+
+    n = last
+    before_aliases, after_aliases = [], []
+    for hops, start_alias, out in ((plan.before, "s0", before_aliases), (plan.after, f"s{last}", after_aliases)):
+        prev_alias = start_alias
+        for hop in hops:
+            n += 1
+            here, there = _ends(hop)
+            lines.append(
+                f"LEFT JOIN ({quote_identifier(CONNECTOR_TABLE)} c{n} "
+                f"JOIN {quote_identifier(hop.to_stereotype.view)} s{n} "
+                f"ON s{n}.{quote_identifier(hop.to_stereotype.primary_key_column)} = c{n}.{quote_identifier(there)})"
+            )
+            lines.append(
+                f"       ON c{n}.{quote_identifier(here)} = {prev_alias}.{quote_identifier(hop.from_stereotype.primary_key_column)} "
+                f"AND c{n}.{quote_identifier(CONNECTOR_TYPE)} = '{hop.relationship.connector_type}'"
+            )
+            out.append((hop.to_stereotype, f"s{n}"))
+            prev_alias = f"s{n}"
+
+    # Columns in line order: the before-part (outermost first), the route, the after-part.
+    # Only the source, the target and the includes are shown; the rest are only joined.
+    target_alias = f"s{last}"
+    included = {inc.stereotype.code: inc.columns for inc in intent.include}
+    ordered = [
+        (st, alias) for st, alias in list(reversed(before_aliases)) + alias_of + after_aliases
+        if alias in ("s0", target_alias) or st.code in included
+    ]
+    tags = _unique_names([f"{st.code}_{st.identifier_attribute.name}" for st, _ in ordered])
+    select = []
+    for (st, alias), tag in zip(ordered, tags):
+        select.append(f"{alias}.{quote_identifier(st.identifier_attribute.column)} AS {tag}")
+        shown = [st.identifier_attribute]
+        if alias == target_alias:
+            shown.append(st.description_attribute)
+            select.append(f"{alias}.{quote_identifier(st.description_attribute.column)} AS {st.code}_{st.description_attribute.name}")
+        for attr in included.get(st.code, ()):
+            if attr not in shown:
+                shown.append(attr)
+                select.append(f"{alias}.{quote_identifier(attr.column)} AS {st.code}_{attr.name}")
+
+    conditions = []
+    if intent.identifier is not None:
+        anchored = intent.anchor_stereotype
+        alias = aliases[0] if anchored.code == intent.source.code else aliases[last]
+        conditions.append(
+            f"{alias}.{quote_identifier(anchored.identifier_attribute.column)} = {params.add(intent.identifier)}"
+        )
+    position = {st.code: i for i, st in enumerate(stereotypes)}
+    for rf in intent.filters:
+        conditions.append(_condition(rf.filter, params, f"s{position[rf.stereotype.code]}"))
+
+    sql = (
+        "SELECT DISTINCT " + ",\n       ".join(select) + "\n"
+        + "\n".join(lines) + "\n"
+        + f"WHERE {' AND '.join(conditions)}\n"
+        + f"ORDER BY {', '.join(tags)};"
+    )
+    return BuiltQuery(sql=sql, params=params.values, readable_sql=_inline(sql, params.values))
+
+
+def _ends(hop) -> tuple[str, str]:
+    """(connector column on the side we come from, connector column on the side we go to) for a hop."""
+    return (CONNECTOR_START, CONNECTOR_END) if hop.direction == FORWARD else (CONNECTOR_END, CONNECTOR_START)
+
+
+def _unique_names(names: list[str]) -> list[str]:
+    """Make column aliases unique: a stereotype seen a second time on the route gets _2, then _3, ..."""
+    seen: dict[str, int] = {}
+    result = []
+    for name in names:
+        seen[name] = seen.get(name, 0) + 1
+        result.append(name if seen[name] == 1 else f"{name}_{seen[name]}")
+    return result
+
+
+def _condition(f: Filter, params: _Params, alias: str | None = None) -> str:
     """Turn one Filter into one SQL condition string.
 
+    alias (relationship queries only) prefixes the column, e.g. s3.[Note]; stereotype
+    searches pass none, so their SQL is unchanged.
     EQUALS -> [col] = @pN (converted to int for number attributes).
     CONTAINS_ANY / CONTAINS_ALL -> ([col] LIKE @p1 OR/AND [col] LIKE @p2 ...), in
     parentheses so it combines correctly with the other filters' AND.
@@ -105,6 +259,8 @@ def _condition(f: Filter, params: _Params) -> str:
     skipped, because skipping a filter would silently return too many rows.
     """
     column = quote_identifier(f.attribute.column)
+    if alias:  # relationship queries join several views, so the column needs its view's alias
+        column = f"{alias}.{column}"
     op = f.operator.name
 
     if op == "EQUALS":

@@ -1,11 +1,15 @@
 """The intent contract: check a raw intent (a dict) and turn it into typed objects.
 
-Phase 1 supports two query types:
+Three query types:
   stereotypeSearch    lookup (has anchor) or search (has filters), never both
   describeStereotype  list a stereotype's business attribute names
+  relationship        follow links from a source stereotype to a target stereotype (or,
+                      with no target, show the source and the included stereotypes linked to it);
+                      anchor (on the source or the target), filters (each on a stereotype of
+                      the route), or both; include adds fields of stereotypes on the route
 
 What: parse_intent() takes the dict the LLM produced and returns a frozen
-StereotypeSearchIntent or DescribeStereotypeIntent.
+StereotypeSearchIntent, DescribeStereotypeIntent or RelationshipIntent.
 
 How: every field is checked against the metadata: allowed and required fields
 come from intents.json, names from stereotypes.json and operators.json. Names
@@ -22,7 +26,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Union
 
-from .errors import IntentError
+from .errors import IdentifierError, IntentError
 from .identifier_resolver import resolve_identifier
 from .metadata_checks import UNSUPPORTED_NAME
 from .metadata_loader import Attribute, Metadata, Operator, Stereotype
@@ -69,7 +73,53 @@ class DescribeStereotypeIntent:
     stereotype: Stereotype
 
 
-Intent = Union[StereotypeSearchIntent, DescribeStereotypeIntent]
+@dataclass(frozen=True)
+class RelationshipFilter:
+    """A filter in a relationship intent: which stereotype it applies to, and the filter itself.
+
+    stereotype is the "on" field: any known stereotype. The planner checks that it is
+    on the chosen route (the source, the target, or one between them). filter is the
+    same Filter a stereotypeSearch uses, already checked against that stereotype.
+    """
+    stereotype: Stereotype
+    filter: Filter
+
+
+@dataclass(frozen=True)
+class Include:
+    """One entry of a relationship's "include": extra fields to show for a stereotype on the route.
+
+    columns are the requested attributes, in the order given, with no duplicates; an
+    include that names no columns gets the stereotype's description. The defaults (TAG
+    for every stereotype, plus DESCRIPTION for the target) are added by the SQL
+    builder, so an include only ever adds fields. The planner checks the stereotype is
+    on the route.
+    """
+    stereotype: Stereotype
+    columns: tuple[Attribute, ...]
+
+
+@dataclass(frozen=True)
+class RelationshipIntent:
+    """A validated relationship question; the input to the planner and the relationship SQL builder.
+
+    At least one of identifier or filters is set, and both may be. identifier belongs
+    to anchor_stereotype: the source by default, or the target when the anchor says
+    "on": <target>. include lists extra fields per stereotype (empty when the question
+    asks for none); there is no "columns" in a relationship. via lists stereotypes the route must pass
+    through (empty when the question doesn't ask for one); the planner checks that
+    such a route exists.
+    """
+    source: Stereotype
+    target: Stereotype | None  # None: no stereotype rows must reach; the source plus its includes, all LEFT-joined
+    identifier: str | None  # resolved against anchor_stereotype, e.g. "UC45"
+    anchor_stereotype: Stereotype | None  # the source or the target; None when there is no anchor
+    filters: tuple[RelationshipFilter, ...]
+    include: tuple[Include, ...]  # extra fields to show, per stereotype on the route
+    via: tuple[Stereotype, ...]
+
+
+Intent = Union[StereotypeSearchIntent, DescribeStereotypeIntent, RelationshipIntent]
 
 
 def parse_intent(raw: Any, metadata: Metadata) -> Intent:
@@ -80,7 +130,8 @@ def parse_intent(raw: Any, metadata: Metadata) -> Intent:
       2. required fields are present and no unknown fields are present (both from intents.json);
       3. source is a known stereotype;
       4. for stereotypeSearch: exactly one of anchor / filters, then the columns,
-         the identifier or each filter.
+         the identifier or each filter;
+         for relationship: see _relationship.
     """
     if not isinstance(raw, dict):
         raise IntentError("The intent must be a JSON object.")
@@ -97,6 +148,14 @@ def parse_intent(raw: Any, metadata: Metadata) -> Intent:
     if missing:
         raise IntentError(f"Missing required field(s) for {query_type}: {sorted(missing)}.")
 
+    if query_type == "relationship" and "columns" in raw:
+        # Relationships name every field under the stereotype it belongs to, in "include".
+        # One way to ask, so the LLM can't mix the two.
+        raise IntentError(
+            "'columns' isn't used in a relationship. Put the fields under 'include', with the "
+            'stereotype they belong to, e.g. "include": [{"stereotype": "DATA", "columns": ["STATUS"]}].'
+        )
+
     extra = set(raw) - spec.allowed_fields
     if extra:
         raise IntentError(
@@ -107,6 +166,8 @@ def parse_intent(raw: Any, metadata: Metadata) -> Intent:
 
     if query_type == "describeStereotype":
         return DescribeStereotypeIntent(stereotype=stereotype)
+    if query_type == "relationship":
+        return _relationship(raw, stereotype, metadata)
 
     has_anchor = "anchor" in raw
     has_filters = "filters" in raw
@@ -130,6 +191,199 @@ def parse_intent(raw: Any, metadata: Metadata) -> Intent:
         identifier=None,
         filters=_filters(raw["filters"], stereotype, metadata),
     )
+
+
+# ---------------------------------------------------------------- relationship
+
+
+def _relationship(raw: dict[str, Any], source: Stereotype, metadata: Metadata) -> RelationshipIntent:
+    """Check the relationship-specific fields and return a RelationshipIntent.
+
+    Order: target (optional when there is an include) is a known stereotype different
+    from the source; at least one of
+    anchor / filters; the anchor resolves against its "on" stereotype (the source by
+    default, or the target); each filter's "on" is a known stereotype; each include's
+    columns belong to its stereotype; via names other stereotypes. Whether a route
+    actually exists (with or without via), and whether every filter's and include's
+    stereotype is on it, is the planner's job.
+    """
+    target = _stereotype(raw["target"], metadata) if "target" in raw else None
+    if target is None and "include" not in raw:
+        raise IntentError(
+            "A relationship needs a 'target' (the stereotype whose objects must be linked) or an 'include' "
+            "(stereotypes to show alongside the source), or both."
+        )
+    if target is not None and target.code == source.code:
+        raise IntentError(f"A relationship needs two different stereotypes, but source and target are both {source.code}.")
+    if target is None and "via" in raw:
+        raise IntentError("'via' needs a 'target': it says which way the route from the source to the target goes.")
+
+    if "anchor" not in raw and "filters" not in raw:
+        raise IntentError(
+            "A relationship question needs an 'anchor' (an identifier to start from), 'filters', or both."
+        )
+
+    anchor_stereotype, identifier = (
+        _relationship_anchor(raw["anchor"], source, target, metadata) if "anchor" in raw else (None, None)
+    )
+    filters = ()
+    if "filters" in raw:
+        if not isinstance(raw["filters"], list) or not raw["filters"]:
+            raise IntentError("'filters' must be a non-empty list.")
+        filters = tuple(_relationship_filter(f, i, metadata) for i, f in enumerate(raw["filters"]))
+
+    return RelationshipIntent(
+        source=source,
+        target=target,
+        identifier=identifier,
+        anchor_stereotype=anchor_stereotype,
+        filters=filters,
+        include=_include(raw["include"], metadata) if "include" in raw else (),
+        via=_via(raw.get("via"), source, target, metadata) if "via" in raw else (),
+    )
+
+
+def _relationship_anchor(
+    raw: Any, source: Stereotype, target: Stereotype | None, metadata: Metadata
+) -> tuple[Stereotype, str]:
+    """Check a relationship anchor {"identifier": ..., "on": ...} and resolve it.
+
+    "on" is optional and says which end the identifier belongs to: the source
+    (default) or the target, e.g. "Which USTPs call UC45?" anchors on the target UC.
+    Returns (that stereotype, the identifier in its stored form).
+
+    If the identifier doesn't fit the chosen end but does fit the other one (e.g.
+    "DATA9" with no "on" in a UC -> DATA question), say so and point to "on": the LLM
+    most likely forgot to set it. Otherwise the resolver's own message is kept.
+    """
+    if not isinstance(raw, dict) or "identifier" not in raw or set(raw) - {"identifier", "on"}:
+        raise IntentError(
+            "'anchor' must be an object with \"identifier\" and, optionally, \"on\" "
+            "(the stereotype the identifier belongs to)."
+        )
+    if "on" in raw:
+        on = raw["on"]
+        code = on.strip().upper() if isinstance(on, str) else None
+        if code == source.code:
+            stereotype, other = source, target
+        elif target is not None and code == target.code:
+            stereotype, other = target, source
+        elif target is None:
+            raise IntentError(
+                f"The anchor's 'on' is {on!r}, but with no target the anchor can only be on the source ({source.code})."
+            )
+        else:
+            raise IntentError(
+                f"The anchor's 'on' is {on!r}, but the anchor can only be on the source ({source.code}) "
+                f"or the target ({target.code})."
+            )
+    else:
+        stereotype, other = source, target
+
+    plain = {"identifier": raw["identifier"]}
+    try:
+        return stereotype, _anchor(plain, stereotype, metadata)
+    except IdentifierError as original:
+        if other is None:
+            raise
+        try:
+            _anchor(plain, other, metadata)
+        except IntentError:
+            raise original from None  # not the other end's either: the original error says what is wrong
+        where = "on the source" if stereotype is source else "on the target"
+        raise IdentifierError(
+            f"The anchor {raw['identifier']!r} is a {other.code} identifier, but the anchor is {where}, "
+            f"{stereotype.code} ({stereotype.display_name}). Set the anchor's 'on' to {other.code}."
+        ) from None
+
+
+def _relationship_filter(raw: Any, index: int, metadata: Metadata) -> RelationshipFilter:
+    """Check a filter's "on" (a known stereotype code), then check the rest exactly like a search filter.
+
+    "on" may be the source, the target or a stereotype between them; the route isn't
+    known yet, so the planner checks that the stereotype is on it. The filter is
+    validated against the stereotype in "on", so a filter with no attribute searches
+    that stereotype's description.
+    """
+    where = f"filters[{index}]"
+    if not isinstance(raw, dict):
+        raise IntentError(f"{where} must be an object.")
+    if "on" not in raw:
+        raise IntentError(
+            f"{where} needs 'on': the stereotype it applies to (the source, the target, "
+            "or one on the route between them)."
+        )
+    try:
+        stereotype = _stereotype(raw["on"], metadata)
+    except IntentError as err:
+        raise IntentError(f"{where}: 'on' is {raw['on']!r}. {err}") from None
+    rest = {k: v for k, v in raw.items() if k != "on"}
+    return RelationshipFilter(stereotype=stereotype, filter=_filter(rest, index, stereotype, metadata))
+
+
+def _include(raw: Any, metadata: Metadata) -> tuple[Include, ...]:
+    """Check "include": a non-empty list of {"stereotype": <code>, "columns": [<attribute names>]}.
+
+    Each stereotype may appear once. "columns" is optional (left out: the description)
+    and, when given, a non-empty list of that stereotype's attributes with no repeats.
+
+    An include can be on the route (adds columns) or beyond the source or the target
+    (LEFT-joined); the planner places it.
+
+    TODO(include, steps 7-8): filters and anchors on includes outside the route, and
+    via with include. See the plan
+    doc "Relationship Queries: Plan for source, target, include, via and filters".
+    Previous version (list of codes, LEFT branches): _to_delete/include_v1_backup_2026-11-05/
+    """
+    if not isinstance(raw, list) or not raw:
+        raise IntentError("'include' must be a non-empty list, or left out.")
+    result = []
+    seen: set[str] = set()
+    for i, entry in enumerate(raw):
+        where = f"include[{i}]"
+        if not isinstance(entry, dict) or "stereotype" not in entry or set(entry) - {"stereotype", "columns"}:
+            raise IntentError(f'{where} must be an object with "stereotype" and, optionally, "columns".')
+        try:
+            stereotype = _stereotype(entry["stereotype"], metadata)
+        except IntentError as err:
+            raise IntentError(f"{where}: 'stereotype' is {entry['stereotype']!r}. {err}") from None
+        if stereotype.code in seen:
+            raise IntentError(f"'include' lists {stereotype.code} twice. Put all its fields in one entry.")
+        seen.add(stereotype.code)
+
+        if "columns" not in entry:
+            columns: tuple[Attribute, ...] = (stereotype.description_attribute,)
+        else:
+            names = entry["columns"]
+            if not isinstance(names, list) or not names:
+                raise IntentError(f"{where}: 'columns' must be a non-empty list of attribute names, or left out.")
+            columns = tuple(_attribute(name, stereotype) for name in names)
+            if len(set(columns)) != len(columns):
+                raise IntentError(f"{where}: 'columns' lists the same attribute twice: {[a.name for a in columns]}.")
+        result.append(Include(stereotype=stereotype, columns=columns))
+    return tuple(result)
+
+
+def _via(raw: Any, source: Stereotype, target: Stereotype | None, metadata: Metadata) -> tuple[Stereotype, ...]:
+    """Check "via": a non-empty list of stereotype codes, none of them the source or target, none repeated.
+
+    "UNSUPPORTED" means the user asked to go through an object type that isn't
+    supported yet; it is rejected by _stereotype like an unsupported source.
+    """
+    if not isinstance(raw, list) or not raw:
+        raise IntentError("'via' must be a non-empty list of stereotype codes, or left out.")
+    result = []
+    for name in raw:
+        stereotype = _stereotype(name, metadata)
+        if stereotype.code in (source.code, target.code if target else None):
+            raise IntentError(
+                f"'via' lists {stereotype.code}, which is already the source or target. "
+                "'via' is only for stereotypes in between."
+            )
+        if any(s.code == stereotype.code for s in result):
+            raise IntentError(f"'via' lists {stereotype.code} twice.")
+        result.append(stereotype)
+    return tuple(result)
 
 
 # ---------------------------------------------------------------- pieces

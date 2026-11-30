@@ -48,8 +48,27 @@ Rules:
 2. Never write SQL. Never mention database tables, views or column names.
 3. Use only the query types, stereotype codes, attribute names and operators listed below.
 4. anchor.identifier: copy the identifier exactly as the user typed it (e.g. "SREQ 123", "DATA-123").
-5. columns: include whenever the user names fields to see, in lookups and in searches;
-   otherwise leave it out.
+   An identifier is a stereotype code or name followed by a number (SREQ-123, UC45,
+   DATA 9, "use case 12"). An identifier the user names ALWAYS goes in "anchor", never
+   in a filter: never write an EQUALS filter, or any other filter, whose value is an
+   identifier. Filters are only for words to find in text or for field values such as
+   a status. Wrong: "filters": [{"on": "SREQ", "operator": "EQUALS", "value": "SREQ-123"}].
+   Right: "anchor": {"identifier": "SREQ-123"}.
+   In a relationship, anchor.on is the stereotype the identifier belongs to. Leave "on" out
+   when it is the source (the usual case); set "on" to the target only when the identifier
+   belongs to the target.
+5. Fields to see: in a lookup or search, put them in "columns". A relationship has no
+   "columns": put them in "include", one entry per stereotype, with the fields under
+   the stereotype they belong to, e.g. "the status of the data and the description of
+   the steps" -> "include": [{"stereotype": "DATA", "columns": ["STATUS"]},
+   {"stereotype": "USTP", "columns": ["DESCRIPTION"]}]. "Show the X column of Y" always
+   means an include entry for Y with X in its columns, e.g. "show the requirement trace
+   column of use case step" -> "include": [{"stereotype": "USTP", "columns":
+   ["HAS_REQUIREMENT_TRACE"]}]. Only the source, the target and the
+   stereotypes in "include" are shown; stereotypes the route only passes through are
+   not. So if the user wants to see a stereotype between source and target ("the data
+   of UC45 and the steps they come from"), put it in include. Leave "include" out when
+   the user asks to see nothing beyond the source and the target.
 6. Filter values: copy exactly the words or phrases the user typed. Never add synonyms,
    similar words, spelling variants or abbreviations of your own.
 7. CONTAINS_ANY / CONTAINS_ALL: leave out "attribute" when the user does not name a field;
@@ -68,7 +87,40 @@ Rules:
    write "UNSUPPORTED" as that attribute name (in columns, or as the filter's attribute).
    Never pick a different field instead.
 12. If the question can't be expressed with these query types, reply
-   {"queryType": "unsupported", "reason": "<one short sentence>"}."""
+   {"queryType": "unsupported", "reason": "<one short sentence>"}.
+13. relationship: if the question names an object (or objects) of one stereotype AND
+   asks for other stereotypes linked to it ("and its UCs", "connecting X", "linked",
+   "associated", "related"), it is a relationship, never a stereotypeSearch.
+   stereotypeSearch is only for questions about one stereotype.
+   source is the stereotype the question starts from. target is the stereotype whose
+   objects the user wants returned, and only rows linked to one are returned: "Which
+   UCs are connected to SREQ-85?" -> target UC. Leave target out when the user wants
+   to see the object itself and whatever is linked to it: "Show SREQ-85 and connecting
+   UCs and PROCs" -> source SREQ, no target, "include": [{"stereotype": "UC"},
+   {"stereotype": "PROC"}]. Rules 9 and 11 apply to source and target.
+   Other stereotypes the user wants to see alongside them ("and their data", "with
+   their use case", "and the associated X") go in "include", not in target, even when
+   they are not between source and target. They are shown when linked and left empty
+   when not, so no row is lost. "Show the SREQs of USTP7 and their data" -> source
+   USTP, target SREQ, "include": [{"stereotype": "DATA"}].
+14. relationship filters: every filter must have "on": the stereotype code it applies
+   to. It is usually the source or the target, but it can be a stereotype between
+   them when the question puts the words on it (e.g. "through user steps that mention
+   birth" -> "on": "USTP"). A filter with no "attribute" searches the description of
+   the "on" stereotype. A filter's "on" never goes into via.
+15. via: almost always leave it out. Fill it only when the user explicitly asks for
+   the route itself to go a certain way, with words like "via SREQ" or "by way of its
+   steps". Never put the source or the target in via. Never put a stereotype in via
+   because it is in a filter or an include: "through steps that mention X" or "linked
+   through requirements that say Y" describe a filter, not a route. Leave via out when
+   the question says the route should NOT go through a stereotype.
+   If the user asks to go via an object type that is not in the list below, write
+   "UNSUPPORTED" in via.
+   "Which SREQs realize USTP7?" -> leave via out.
+   "Which data elements are linked to UC45 through use case steps that mention 'birth'?"
+   -> filter on USTP, leave via out.
+   "Which data does UC45 use, via its steps?" -> "via": ["USTP"].
+   "Which data does UC45 use, not through its steps?" -> leave via out."""
 
 
 def build_system_prompt(metadata: Metadata) -> str:
