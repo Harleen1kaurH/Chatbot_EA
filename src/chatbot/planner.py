@@ -23,6 +23,9 @@ the graph or invents a route.
      These extension hops are LEFT-joined by the SQL builder.
      Filters and includes never change which route is chosen: only source, target
      and via do.
+  With no target there is no route: the source alone, and every include is placed on
+  one side of it (before it if the approved route is written towards the source,
+  after it otherwise), all LEFT-joined.
 
 Why: the joins decide whether an analysis is right, so they come from approved
 metadata, never from the LLM. The planner knows nothing about views, columns,
@@ -58,15 +61,21 @@ class Plan:
     reversed is True when the route is written in canonical_paths.json in the other
     direction (e.g. UC_DATA used for a DATA -> UC question); it is kept for logs and tests.
     """
-    path: CanonicalPath
+    path: CanonicalPath | None  # None when the question has no target
     reversed: bool
     hops: tuple[Hop, ...]  # the route, source -> target: INNER joins
     before: tuple[Hop, ...] = ()  # walked outward from the source, for includes before it: LEFT joins
     after: tuple[Hop, ...] = ()  # walked outward from the target, for includes after it: LEFT joins
+    start: Stereotype | None = None  # the source; the whole route when there is no target (no hops)
 
     @property
     def stereotypes(self) -> tuple[Stereotype, ...]:
-        """Every stereotype along the route, in walking order, e.g. (DATA, SREQ, USTP, UC)."""
+        """Every stereotype along the route, in walking order, e.g. (DATA, SREQ, USTP, UC).
+
+        With no target the route is the source alone.
+        """
+        if not self.hops:
+            return (self.start,)
         return (self.hops[0].from_stereotype,) + tuple(h.to_stereotype for h in self.hops)
 
     @property
@@ -88,13 +97,17 @@ def plan_route(intent: RelationshipIntent, metadata: Metadata) -> Plan:
     on the route (or is on it twice, so it's unclear which one is meant), or when an
     include can't be placed on one approved line with the route.
     """
-    source, target = intent.source.code, intent.target.code
-    path, is_reversed = _choose_path(source, target, intent.via, metadata)
-    steps = tuple(reversed(path.steps)) if is_reversed else path.steps
-    plan = Plan(path=path, reversed=is_reversed, hops=_hops(source, steps, metadata))
+    source = intent.source.code
+    if intent.target is None:
+        path, is_reversed, hops = None, False, ()
+    else:
+        path, is_reversed = _choose_path(source, intent.target.code, intent.via, metadata)
+        steps = tuple(reversed(path.steps)) if is_reversed else path.steps
+        hops = _hops(source, steps, metadata)
+    plan = Plan(path=path, reversed=is_reversed, hops=hops, start=intent.source)
     _check_filters_on_route(intent, plan)
     before, after = _extensions(intent, plan, metadata)
-    plan = Plan(path=path, reversed=is_reversed, hops=plan.hops, before=before, after=after)
+    plan = Plan(path=path, reversed=is_reversed, hops=hops, before=before, after=after, start=intent.source)
     _check_line(intent, plan, metadata)
     return plan
 
@@ -113,14 +126,21 @@ def _check_filters_on_route(intent: RelationshipIntent, plan: Plan) -> None:
             )
         if count == 0:
             raise RouteError(
-                f"filters[{i}] is on {rf.stereotype.code}, but the route from {intent.source.code} "
-                f"to {intent.target.code} ({route}) doesn't pass through {rf.stereotype.code}."
+                f"filters[{i}] is on {rf.stereotype.code}, but {_describe(intent, route)} "
+                f"doesn't pass through {rf.stereotype.code}."
             )
         if count > 1:
             raise RouteError(
                 f"filters[{i}] is on {rf.stereotype.code}, but the route ({route}) passes through "
                 f"{rf.stereotype.code} {count} times, so it's unclear which one the filter means."
             )
+
+
+def _describe(intent: RelationshipIntent, route: str) -> str:
+    """'the route from UC to DATA (UC -> USTP -> SREQ -> DATA)', or 'the source (UC)' with no target."""
+    if intent.target is None:
+        return f"the question has no target, so the route is only the source ({route}), and it"
+    return f"the route from {intent.source.code} to {intent.target.code} ({route})"
 
 
 # ---------------------------------------------------------------- includes off the route
@@ -142,6 +162,16 @@ def _extensions(intent: RelationshipIntent, plan: Plan, metadata: Metadata) -> t
         code = inc.stereotype.code
         if code in route:
             continue  # on the route: only adds columns
+        if intent.target is None:
+            # The source is both ends. Put the include on the side the approved route is
+            # written from, so the line reads in business order (PROC ... UC ... SREQ).
+            walk = _walk_default(source, code, metadata)
+            if walk is None:
+                raise RouteError(
+                    f"include[{i}] is {code}, but there is no approved route between {source} and {code}."
+                )
+            (before if (source, code) not in metadata.default_path else after).append(walk)
+            continue
         placed = False
         for end, bucket in ((target, after), (source, before)):
             walk = _walk_default(end, code, metadata)
@@ -157,7 +187,7 @@ def _extensions(intent: RelationshipIntent, plan: Plan, metadata: Metadata) -> t
                 f"include[{i}] is {code}, but it can't be shown with the route {' -> '.join(route)}: {why}."
             )
     return (_one_line(before, source, metadata, "before the source"),
-            _one_line(after, target, metadata, "after the target"))
+            _one_line(after, target, metadata, "after the target" if intent.target else "after the source"))
 
 
 def _walk_default(start: str, end: str, metadata: Metadata) -> tuple[list[str], tuple[str, ...]] | None:

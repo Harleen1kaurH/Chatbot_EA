@@ -64,8 +64,11 @@ Rules:
    {"stereotype": "USTP", "columns": ["DESCRIPTION"]}]. "Show the X column of Y" always
    means an include entry for Y with X in its columns, e.g. "show the requirement trace
    column of use case step" -> "include": [{"stereotype": "USTP", "columns":
-   ["HAS_REQUIREMENT_TRACE"]}]. Leave "include" out when the user names no fields;
-   every stereotype on the route is shown with its TAG anyway.
+   ["HAS_REQUIREMENT_TRACE"]}]. Only the source, the target and the
+   stereotypes in "include" are shown; stereotypes the route only passes through are
+   not. So if the user wants to see a stereotype between source and target ("the data
+   of UC45 and the steps they come from"), put it in include. Leave "include" out when
+   the user asks to see nothing beyond the source and the target.
 6. Filter values: copy exactly the words or phrases the user typed. Never add synonyms,
    similar words, spelling variants or abbreviations of your own.
 7. CONTAINS_ANY / CONTAINS_ALL: leave out "attribute" when the user does not name a field;
@@ -85,8 +88,16 @@ Rules:
    Never pick a different field instead.
 12. If the question can't be expressed with these query types, reply
    {"queryType": "unsupported", "reason": "<one short sentence>"}.
-13. relationship: source is the stereotype the question starts from, target is the
-   stereotype whose objects the user wants returned. Rules 9 and 11 apply to both.
+13. relationship: if the question names an object (or objects) of one stereotype AND
+   asks for other stereotypes linked to it ("and its UCs", "connecting X", "linked",
+   "associated", "related"), it is a relationship, never a stereotypeSearch.
+   stereotypeSearch is only for questions about one stereotype.
+   source is the stereotype the question starts from. target is the stereotype whose
+   objects the user wants returned, and only rows linked to one are returned: "Which
+   UCs are connected to SREQ-85?" -> target UC. Leave target out when the user wants
+   to see the object itself and whatever is linked to it: "Show SREQ-85 and connecting
+   UCs and PROCs" -> source SREQ, no target, "include": [{"stereotype": "UC"},
+   {"stereotype": "PROC"}]. Rules 9 and 11 apply to source and target.
    Other stereotypes the user wants to see alongside them ("and their data", "with
    their use case", "and the associated X") go in "include", not in target, even when
    they are not between source and target. They are shown when linked and left empty

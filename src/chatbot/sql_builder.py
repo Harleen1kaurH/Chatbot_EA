@@ -130,18 +130,25 @@ def build_relationship_sql(intent: RelationshipIntent, plan: Plan) -> BuiltQuery
     connector to some other kind of object can't match on its own. Aliases follow the
     join order: s0 is the source, then the route, then the before-part, then the after-part.
 
-    SELECT lists each stereotype's identifier in route order (UC_TAG, USTP_TAG, ...),
-    then the target's other columns (DATA_DESCRIPTION, ...). No DISTINCT: with the
-    Connector_Type filter, two objects are linked by at most one connector, so every
-    row is a different combination of objects. The anchor is matched on the alias of
+    Only the stereotypes the question asks for are shown: the source, the target and
+    the includes. Stereotypes the joins only pass through (e.g. USTP and SREQ in
+    "Which data does UC45 use?") are joined but not shown. SELECT DISTINCT: two rows
+    that differ only in a hidden stereotype (UC45 reaches DATA5 through two SREQs)
+    would otherwise look like duplicates. A row means "these objects are linked", not
+    "this is one path". The anchor is matched on the alias of
     its stereotype (s0 for the source, sN for the target); each filter on the alias of
     its stereotype's position on the route (the planner checked it appears exactly once). ORDER BY is the identifier
-    columns in route order; identifiers are unique per stereotype, so the order is stable.
+    columns of the shown stereotypes in line order; identifiers are unique per
+    stereotype, so the order is stable.
 
-    Columns follow the line, outer end to outer end (plan.line): TAG for every
-    stereotype, plus DESCRIPTION for the target, then the fields each include asks for
-    (a field already shown is not repeated). Names are <CODE>_<ATTRIBUTE>, e.g.
-    USTP_DESCRIPTION. ORDER BY is every TAG in that same order.
+    With no target there is no route: FROM is the source and every include is a LEFT
+    join, so the source's objects always appear.
+
+    Columns follow the line, outer end to outer end (plan.line): TAG for every shown
+    stereotype, plus DESCRIPTION for the target (the source when there is no target),
+    then the fields each include asks for (a field already shown is not repeated).
+    Names are <CODE>_<ATTRIBUTE>, e.g. USTP_DESCRIPTION. ORDER BY is every shown TAG in
+    that same order.
     """
     params = _Params()
     stereotypes = plan.stereotypes
@@ -185,10 +192,14 @@ def build_relationship_sql(intent: RelationshipIntent, plan: Plan) -> BuiltQuery
             prev_alias = f"s{n}"
 
     # Columns in line order: the before-part (outermost first), the route, the after-part.
-    ordered = list(reversed(before_aliases)) + alias_of + after_aliases
-    tags = _unique_names([f"{st.code}_{st.identifier_attribute.name}" for st, _ in ordered])
-    included = {inc.stereotype.code: inc.columns for inc in intent.include}
+    # Only the source, the target and the includes are shown; the rest are only joined.
     target_alias = f"s{last}"
+    included = {inc.stereotype.code: inc.columns for inc in intent.include}
+    ordered = [
+        (st, alias) for st, alias in list(reversed(before_aliases)) + alias_of + after_aliases
+        if alias in ("s0", target_alias) or st.code in included
+    ]
+    tags = _unique_names([f"{st.code}_{st.identifier_attribute.name}" for st, _ in ordered])
     select = []
     for (st, alias), tag in zip(ordered, tags):
         select.append(f"{alias}.{quote_identifier(st.identifier_attribute.column)} AS {tag}")
@@ -213,7 +224,7 @@ def build_relationship_sql(intent: RelationshipIntent, plan: Plan) -> BuiltQuery
         conditions.append(_condition(rf.filter, params, f"s{position[rf.stereotype.code]}"))
 
     sql = (
-        "SELECT " + ",\n       ".join(select) + "\n"
+        "SELECT DISTINCT " + ",\n       ".join(select) + "\n"
         + "\n".join(lines) + "\n"
         + f"WHERE {' AND '.join(conditions)}\n"
         + f"ORDER BY {', '.join(tags)};"
