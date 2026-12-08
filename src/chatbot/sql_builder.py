@@ -9,15 +9,16 @@ How: names come from the metadata, values become @p1, @p2 ... parameters, and th
 statement is assembled from a fixed template:
     SELECT <columns> FROM <view> WHERE <conditions AND-ed> ORDER BY <identifier>, <primary key>
 For a relationship, each hop of the plan adds two joins (the connector, then the
-next view), and the SELECT lists every stereotype's identifier along the route
-followed by the target's columns; see build_relationship_sql.
+next view), and the SELECT DISTINCT lists only the stereotypes the question shows
+(source, target, includes); see build_relationship_sql.
 
 Safety rules:
   * View and column names come only from metadata and are always bracket-quoted.
     Brackets are needed even for plain names: PROC is a T-SQL reserved word.
   * Every user value is a parameter (@p1, @p2, ...), never part of the SQL text.
   * LIKE wildcards typed by the user (% _ [) are escaped, so they match literally.
-  * Every query has a stable ORDER BY (identifier column, then primary key).
+  * Every query has a stable ORDER BY: identifier, then primary key, for a search;
+    the identifiers of the shown stereotypes, in line order, for a relationship.
 
 The output also includes a readable version with the values filled in, for
 manual review only. It must never be executed by code.
@@ -32,7 +33,8 @@ import re
 from dataclasses import dataclass
 
 from .intent import Filter, RelationshipIntent, StereotypeSearchIntent
-from .planner import FORWARD, Plan
+from .metadata_loader import Stereotype
+from .planner import FORWARD, Hop, Plan
 
 # t_connector holds every link drawn in EA. Its name and columns are the same for every
 # relationship, so they live here rather than in relationships.json.
@@ -130,16 +132,22 @@ def build_relationship_sql(intent: RelationshipIntent, plan: Plan) -> BuiltQuery
     connector to some other kind of object can't match on its own. Aliases follow the
     join order: s0 is the source, then the route, then the before-part, then the after-part.
 
+    Every filter goes in WHERE, wherever its stereotype is, and drops the rows that don't
+    match. On an include outside the route that includes the rows where nothing of that
+    stereotype is linked (NULL never matches), so "the data of SREQ-85 and its use cases
+    whose status is Complete" returns only the rows whose use case is Complete. Hops
+    further out stay optional: their rows are kept with NULLs.
+
     Only the stereotypes the question asks for are shown: the source, the target and
-    the includes. Stereotypes the joins only pass through (e.g. USTP and SREQ in
-    "Which data does UC45 use?") are joined but not shown. SELECT DISTINCT: two rows
-    that differ only in a hidden stereotype (UC45 reaches DATA5 through two SREQs)
-    would otherwise look like duplicates. A row means "these objects are linked", not
-    "this is one path". The anchor is matched on the alias of
-    its stereotype (s0 for the source, sN for the target); each filter on the alias of
-    its stereotype's position on the route (the planner checked it appears exactly once). ORDER BY is the identifier
-    columns of the shown stereotypes in line order; identifiers are unique per
-    stereotype, so the order is stable.
+    the includes (intent.py adds every filtered stereotype to the includes). Stereotypes
+    the joins only pass through (e.g. USTP and SREQ in "Which data does UC45 use?") are
+    joined but not shown. SELECT DISTINCT: two rows that differ only in a hidden
+    stereotype (UC45 reaches DATA5 through two SREQs) would otherwise look like
+    duplicates. A row means "these objects are linked", not "this is one path".
+    The anchor is matched on the alias of its stereotype (s0 for the source, sN for the
+    target); each filter on the alias of its stereotype on the line (the planner
+    checked it appears exactly once). Parameters are added in the order their text is
+    written (joins, then the anchor, then the filters), so @p1, @p2 ... appear in order.
 
     With no target there is no route: FROM is the source and every include is a LEFT
     join, so the source's objects always appear.
@@ -148,16 +156,16 @@ def build_relationship_sql(intent: RelationshipIntent, plan: Plan) -> BuiltQuery
     stereotype, plus DESCRIPTION for the target (the source when there is no target),
     then the fields each include asks for (a field already shown is not repeated).
     Names are <CODE>_<ATTRIBUTE>, e.g. USTP_DESCRIPTION. ORDER BY is every shown TAG in
-    that same order.
+    that same order; identifiers are unique per stereotype, so the order is stable.
     """
     params = _Params()
     stereotypes = plan.stereotypes
     last = len(stereotypes) - 1
-    aliases = {0: "s0", last: f"s{last}"}
+    target_alias = f"s{last}"  # the source itself (s0) when there is no target
 
     # Joins: the route (INNER), then the before-part and the after-part (LEFT, bracketed).
     lines = [f"FROM {quote_identifier(stereotypes[0].view)} s0"]
-    alias_of: list[tuple[object, str]] = [(stereotypes[0], "s0")]  # (stereotype, alias), in join order
+    alias_of: list[tuple[Stereotype, str]] = [(stereotypes[0], "s0")]  # the route: (stereotype, alias), in join order
     for i, hop in enumerate(plan.hops, start=1):
         here, there = _ends(hop)
         lines.append(
@@ -172,9 +180,10 @@ def build_relationship_sql(intent: RelationshipIntent, plan: Plan) -> BuiltQuery
         )
         alias_of.append((hop.to_stereotype, f"s{i}"))
 
-    n = last
-    before_aliases, after_aliases = [], []
-    for hops, start_alias, out in ((plan.before, "s0", before_aliases), (plan.after, f"s{last}", after_aliases)):
+    n = last  # the extension aliases continue the numbering after the route
+    before_aliases: list[tuple[Stereotype, str]] = []  # walked outward from the source
+    after_aliases: list[tuple[Stereotype, str]] = []  # walked outward from the target
+    for hops, start_alias, out in ((plan.before, "s0", before_aliases), (plan.after, target_alias, after_aliases)):
         prev_alias = start_alias
         for hop in hops:
             n += 1
@@ -193,7 +202,6 @@ def build_relationship_sql(intent: RelationshipIntent, plan: Plan) -> BuiltQuery
 
     # Columns in line order: the before-part (outermost first), the route, the after-part.
     # Only the source, the target and the includes are shown; the rest are only joined.
-    target_alias = f"s{last}"
     included = {inc.stereotype.code: inc.columns for inc in intent.include}
     ordered = [
         (st, alias) for st, alias in list(reversed(before_aliases)) + alias_of + after_aliases
@@ -201,7 +209,7 @@ def build_relationship_sql(intent: RelationshipIntent, plan: Plan) -> BuiltQuery
     ]
     tags = _unique_names([f"{st.code}_{st.identifier_attribute.name}" for st, _ in ordered])
     select = []
-    for (st, alias), tag in zip(ordered, tags):
+    for (st, alias), tag in zip(ordered, tags, strict=True):
         select.append(f"{alias}.{quote_identifier(st.identifier_attribute.column)} AS {tag}")
         shown = [st.identifier_attribute]
         if alias == target_alias:
@@ -215,13 +223,14 @@ def build_relationship_sql(intent: RelationshipIntent, plan: Plan) -> BuiltQuery
     conditions = []
     if intent.identifier is not None:
         anchored = intent.anchor_stereotype
-        alias = aliases[0] if anchored.code == intent.source.code else aliases[last]
+        alias = "s0" if anchored.code == intent.source.code else target_alias
         conditions.append(
             f"{alias}.{quote_identifier(anchored.identifier_attribute.column)} = {params.add(intent.identifier)}"
         )
-    position = {st.code: i for i, st in enumerate(stereotypes)}
+    # Every filter in WHERE, on its stereotype's alias: on the route or in an extension.
+    alias_by_code = {st.code: alias for st, alias in alias_of + before_aliases + after_aliases}
     for rf in intent.filters:
-        conditions.append(_condition(rf.filter, params, f"s{position[rf.stereotype.code]}"))
+        conditions.append(_condition(rf.filter, params, alias_by_code[rf.stereotype.code]))
 
     sql = (
         "SELECT DISTINCT " + ",\n       ".join(select) + "\n"
@@ -232,7 +241,7 @@ def build_relationship_sql(intent: RelationshipIntent, plan: Plan) -> BuiltQuery
     return BuiltQuery(sql=sql, params=params.values, readable_sql=_inline(sql, params.values))
 
 
-def _ends(hop) -> tuple[str, str]:
+def _ends(hop: Hop) -> tuple[str, str]:
     """(connector column on the side we come from, connector column on the side we go to) for a hop."""
     return (CONNECTOR_START, CONNECTOR_END) if hop.direction == FORWARD else (CONNECTOR_END, CONNECTOR_START)
 

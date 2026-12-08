@@ -6,23 +6,21 @@ order from the question's source to its target, each with its direction.
 
 How: it only looks up routes written in canonical_paths.json; it never searches
 the graph or invents a route.
-  1. Pick the route.
-       No via:   the default route for (source, target); if that pair has none,
-                 the default for (target, source), walked backwards.
-       With via: every route for the pair (or the reversed pair) that passes
-                 through all the via stereotypes. One left: use it. Several: the
-                 default if it is one of them, otherwise the question is ambiguous.
+  1. Pick the route: the default route for (source, target); if that pair has none,
+     the default for (target, source), walked backwards. Other (non-default) routes in
+     canonical_paths.json are not used for now.
   2. If the route is walked backwards, reverse the order of its steps.
   3. Walk the steps from the source. At each step the current stereotype is either
      the relationship's stored Start (walk forward) or its stored End (walk backward).
-  4. Check every filter's stereotype is on the route exactly once.
-  5. Place every include that is not on the route: after the target (the default
+  4. Place every include that is not on the route: after the target (the default
      route target -> include touches the route only at the target) or before the
      source (likewise from the source). The includes at each end must form one line,
      and the whole line (before + route + after) must itself be an approved route.
      These extension hops are LEFT-joined by the SQL builder.
-     Filters and includes never change which route is chosen: only source, target
-     and via do.
+     Filters and includes never change which route is chosen: only source and target do.
+  5. Check every filter's stereotype is on the line exactly once. Every filtered
+     stereotype is shown (intent.py adds it to the includes, so step 4 placed it), and
+     every filter drops the rows that don't match.
   With no target there is no route: the source alone, and every include is placed on
   one side of it (before it if the approved route is written towards the source,
   after it otherwise), all LEFT-joined.
@@ -38,7 +36,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .errors import RouteError
-from .intent import RelationshipIntent
+from .intent import Include, RelationshipIntent
 from .metadata_loader import CanonicalPath, Metadata, Relationship, Stereotype
 
 FORWARD = "forward"  # walking from the connector's stored Start to its End
@@ -59,7 +57,7 @@ class Plan:
     """The planner's output: the route chosen and the hops to join, from the question's source to its target.
 
     reversed is True when the route is written in canonical_paths.json in the other
-    direction (e.g. UC_DATA used for a DATA -> UC question); it is kept for logs and tests.
+    direction (e.g. UC_DATA used for a DATA -> UC question); it is kept for logs.
     """
     path: CanonicalPath | None  # None when the question has no target
     reversed: bool
@@ -92,55 +90,43 @@ class Plan:
 def plan_route(intent: RelationshipIntent, metadata: Metadata) -> Plan:
     """Choose the route for a relationship intent and work out the direction of every hop.
 
-    Raises RouteError when no approved route fits, when 'via' leaves several routes
-    and none of them is the default, or when a filter's stereotype is not
-    on the route (or is on it twice, so it's unclear which one is meant), or when an
-    include can't be placed on one approved line with the route.
+    Raises RouteError when no approved route fits, when an include (or a filtered
+    stereotype, which intent.py turned into one) can't be placed on one approved line
+    with the route, or when a filter's stereotype is on the line twice, so it's unclear
+    which one is meant.
     """
     source = intent.source.code
     if intent.target is None:
         path, is_reversed, hops = None, False, ()
     else:
-        path, is_reversed = _choose_path(source, intent.target.code, intent.via, metadata)
+        path, is_reversed = _choose_path(source, intent.target.code, metadata)
         steps = tuple(reversed(path.steps)) if is_reversed else path.steps
         hops = _hops(source, steps, metadata)
     plan = Plan(path=path, reversed=is_reversed, hops=hops, start=intent.source)
-    _check_filters_on_route(intent, plan)
     before, after = _extensions(intent, plan, metadata)
     plan = Plan(path=path, reversed=is_reversed, hops=hops, before=before, after=after, start=intent.source)
+    _check_filters(intent, plan)
     _check_line(intent, plan, metadata)
     return plan
 
 
-def _check_filters_on_route(intent: RelationshipIntent, plan: Plan) -> None:
-    """Every filter's stereotype must appear on the route exactly once."""
-    codes = [s.code for s in plan.stereotypes]
-    route = " -> ".join(codes)
+def _check_filters(intent: RelationshipIntent, plan: Plan) -> None:
+    """Every filter's stereotype must be on the line exactly once, so its alias is unambiguous.
+
+    It is always on the line: the source and the target are on it, and intent.py adds
+    every other filtered stereotype to the includes, which _extensions placed (or
+    rejected). What can still go wrong is a route that visits the stereotype twice.
+    Every filter drops the rows that don't match, wherever it is.
+    """
+    line_codes = [s.code for s in plan.line]
     for i, rf in enumerate(intent.filters):
-        count = codes.count(rf.stereotype.code)
-        if count == 0 and rf.stereotype.code in {inc.stereotype.code for inc in intent.include}:
-            # TODO(include, step 7): filters on included stereotypes, in the LEFT join's ON clause.
-            raise RouteError(
-                f"filters[{i}] is on {rf.stereotype.code}, which is shown with 'include' outside the route "
-                f"({route}). Filters on included stereotypes are not supported yet."
-            )
-        if count == 0:
-            raise RouteError(
-                f"filters[{i}] is on {rf.stereotype.code}, but {_describe(intent, route)} "
-                f"doesn't pass through {rf.stereotype.code}."
-            )
+        code = rf.stereotype.code
+        count = line_codes.count(code)
         if count > 1:
             raise RouteError(
-                f"filters[{i}] is on {rf.stereotype.code}, but the route ({route}) passes through "
-                f"{rf.stereotype.code} {count} times, so it's unclear which one the filter means."
+                f"filters[{i}] is on {code}, but the route ({' -> '.join(line_codes)}) passes through "
+                f"{code} {count} times, so it's unclear which one the filter means."
             )
-
-
-def _describe(intent: RelationshipIntent, route: str) -> str:
-    """'the route from UC to DATA (UC -> USTP -> SREQ -> DATA)', or 'the source (UC)' with no target."""
-    if intent.target is None:
-        return f"the question has no target, so the route is only the source ({route}), and it"
-    return f"the route from {intent.source.code} to {intent.target.code} ({route})"
 
 
 # ---------------------------------------------------------------- includes off the route
@@ -167,9 +153,7 @@ def _extensions(intent: RelationshipIntent, plan: Plan, metadata: Metadata) -> t
             # written from, so the line reads in business order (PROC ... UC ... SREQ).
             walk = _walk_default(source, code, metadata)
             if walk is None:
-                raise RouteError(
-                    f"include[{i}] is {code}, but there is no approved route between {source} and {code}."
-                )
+                raise RouteError(f"{_named(i, inc)}, but there is no approved route between {source} and {code}.")
             (before if (source, code) not in metadata.default_path else after).append(walk)
             continue
         placed = False
@@ -183,11 +167,16 @@ def _extensions(intent: RelationshipIntent, plan: Plan, metadata: Metadata) -> t
             reachable = _walk_default(target, code, metadata) or _walk_default(source, code, metadata)
             why = ("it would branch off the middle of the route" if reachable
                    else f"there is no approved route to {code}")
-            raise RouteError(
-                f"include[{i}] is {code}, but it can't be shown with the route {' -> '.join(route)}: {why}."
-            )
+            raise RouteError(f"{_named(i, inc)}, but it can't be shown with the route {' -> '.join(route)}: {why}.")
     return (_one_line(before, source, metadata, "before the source"),
             _one_line(after, target, metadata, "after the target" if intent.target else "after the source"))
+
+
+def _named(i: int, inc: Include) -> str:
+    """How an error names an include: as the question wrote it, or as the filter that added it."""
+    if inc.from_filter is not None:
+        return f"filters[{inc.from_filter}] is on {inc.stereotype.code}"
+    return f"include[{i}] is {inc.stereotype.code}"
 
 
 def _walk_default(start: str, end: str, metadata: Metadata) -> tuple[list[str], tuple[str, ...]] | None:
@@ -223,7 +212,7 @@ def _check_line(intent: RelationshipIntent, plan: Plan, metadata: Metadata) -> N
         count = codes.count(inc.stereotype.code)
         if count > 1:
             raise RouteError(
-                f"include[{i}] is {inc.stereotype.code}, but the route ({shown}) passes through "
+                f"{_named(i, inc)}, but the route ({shown}) passes through "
                 f"{inc.stereotype.code} {count} times, so it's unclear which one is meant."
             )
     if not (plan.before or plan.after):
@@ -236,49 +225,13 @@ def _check_line(intent: RelationshipIntent, plan: Plan, metadata: Metadata) -> N
 # ---------------------------------------------------------------- choosing the route
 
 
-def _choose_path(
-    source: str, target: str, via: tuple[Stereotype, ...], metadata: Metadata
-) -> tuple[CanonicalPath, bool]:
-    """Return (path, reversed) for the question's source and target, honouring via."""
-    if not via:
-        if (source, target) in metadata.default_path:
-            return metadata.default_path[(source, target)], False
-        if (target, source) in metadata.default_path:
-            return metadata.default_path[(target, source)], True
-        raise RouteError(f"There is no supported route between {source} and {target}.")
-
-    if (source, target) in metadata.paths_by_pair:
-        routes, is_reversed = metadata.paths_by_pair[(source, target)], False
-    elif (target, source) in metadata.paths_by_pair:
-        routes, is_reversed = metadata.paths_by_pair[(target, source)], True
-    else:
-        raise RouteError(f"There is no supported route between {source} and {target}.")
-
-    wanted = {s.code for s in via}
-    matching = [p for p in routes if wanted <= _route_stereotypes(p, metadata)]
-    through = ", ".join(s.code for s in via)
-    if not matching:
-        raise RouteError(f"There is no supported route from {source} to {target} through {through}.")
-    if len(matching) == 1:
-        return matching[0], is_reversed
-    defaults = [p for p in matching if p.is_default]
-    if defaults:
-        return defaults[0], is_reversed
-    raise RouteError(
-        f"Several routes from {source} to {target} go through {through}; "
-        "the question needs to say more precisely which way to go."
-    )
-
-
-def _route_stereotypes(path: CanonicalPath, metadata: Metadata) -> set[str]:
-    """Every stereotype code a path passes through, ends included. Direction doesn't matter here."""
-    codes = {path.source}
-    current = path.source
-    for step in path.steps:
-        rel = metadata.relationships[step]
-        current = rel.target if current == rel.source else rel.source
-        codes.add(current)
-    return codes
+def _choose_path(source: str, target: str, metadata: Metadata) -> tuple[CanonicalPath, bool]:
+    """Return (path, reversed): the default route for (source, target), or for (target, source) walked backwards."""
+    if (source, target) in metadata.default_path:
+        return metadata.default_path[(source, target)], False
+    if (target, source) in metadata.default_path:
+        return metadata.default_path[(target, source)], True
+    raise RouteError(f"There is no supported route between {source} and {target}.")
 
 
 # ---------------------------------------------------------------- directions

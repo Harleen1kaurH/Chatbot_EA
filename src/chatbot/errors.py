@@ -48,15 +48,14 @@ class IdentifierError(IntentError):
 class RouteError(IntentError):
     """A relationship intent is valid, but no approved route answers it.
 
-    Raised by planner.py: no route between the two stereotypes, none through the
-    requested 'via' stereotypes, or several equally good ones. A subclass of
-    IntentError, because the question can't be answered as asked.
+    Raised by planner.py: no route between the two stereotypes, or an included (or
+    filtered) stereotype that can't be placed on one approved line with the route.
+    A subclass of IntentError, because the question can't be answered as asked.
     """
 
 
 class IntentExtractionError(ChatbotError):
     """The LLM's reply could not be turned into a valid intent.
 
-    Raised by intent_extraction.py and ollama_client.py: empty or non-JSON reply,
-    timeout, Ollama not running, unknown model.
+    Raised by intent_extraction.py: empty reply, not JSON, or not a JSON object.
     """

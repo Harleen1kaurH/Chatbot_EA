@@ -1,17 +1,16 @@
 """Generate a JSON Schema for intents from the metadata.
 
-The schema is handed to the LLM (e.g. Ollama's `format` field) so its reply is
+The schema is handed to the LLM (its structured-output option) so its reply is
 forced into the right shape: only known query types, stereotype codes,
 attribute names and operators can appear.
 
-How: JSON Schema is an open standard (json-schema.org), not an Ollama format.
-Ollama turns it into a grammar and, while the model writes its reply, blocks any
-token that would break it. The meaning of each field comes from the system
+How: JSON Schema is an open standard (json-schema.org). An LLM server with
+structured output turns it into a grammar and, while the model writes its reply,
+blocks any token that would break it. The meaning of each field comes from the system
 prompt; the schema only limits what can be written.
 
-This is helpful but not necessary. Ollama supports structured output hence this is useful. If the
-production LLM supports structured output then this file can be used, if not then it can be deleted.
-The code works fine without it.
+The schema is optional. If the production LLM supports structured output, pass it
+this schema; if not, leave it out: intent.py checks every reply either way.
 
 The schema covers shape only. Rules that depend on combinations (e.g. COMMENTS
 exists for UC, CONTAINS_ANY needs a text attribute, exactly one of anchor/filters)
@@ -32,7 +31,7 @@ def build_intent_schema(metadata: Metadata) -> dict[str, Any]:
 
       search        stereotypeSearch with anchor / columns / filters
       describe      describeStereotype with source
-      relationship  relationship with source / target / anchor / filters (each with "on") / include / via
+      relationship  relationship with source / target / anchor / filters (each with "on") / include
       unsupported  {"queryType": "unsupported", "reason": ...}, the LLM's way to say no
 
     Allowed names (stereotypes, attributes, operators) and required fields come from
@@ -89,10 +88,10 @@ def build_intent_schema(metadata: Metadata) -> dict[str, Any]:
         "additionalProperties": False,
     }
 
-    # Property order matters: Ollama turns the schema into a grammar that only allows
+    # Property order matters: a grammar built from the schema only allows
     # optional fields in the order listed here. Once the model writes "filters", it can
     # no longer write a field listed before it. So the order is the natural order of an
-    # intent (and of the examples in intents.json): anchor, filters, include, via.
+    # intent (and of the examples in intents.json): anchor, filters, include.
     relationship = {
         "type": "object",
         "properties": {
@@ -113,7 +112,7 @@ def build_intent_schema(metadata: Metadata) -> dict[str, Any]:
                 "items": {
                     "type": "object",
                     "properties": {
-                        # Which end of the route the filter applies to; intent.py checks it is the source or target.
+                        # The stereotype the filter applies to; the planner checks it is on the route or linked to it.
                         "on": {"enum": sorted(metadata.stereotypes)},
                         **search["properties"]["filters"]["items"]["properties"],
                     },
@@ -135,7 +134,6 @@ def build_intent_schema(metadata: Metadata) -> dict[str, Any]:
                     "additionalProperties": False,
                 },
             },
-            "via": {"type": "array", "items": {"enum": stereotypes}, "minItems": 1},
         },
         "required": sorted(metadata.query_types["relationship"].required_fields),
         "additionalProperties": False,

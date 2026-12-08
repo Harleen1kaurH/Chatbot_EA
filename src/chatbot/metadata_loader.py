@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -51,8 +51,9 @@ class Attribute:
 class Stereotype:
     """One EA object type (SREQ, UC, DATA, ...) and how it is stored in the database.
 
-    view is the database view to query; primary_key_column is EA's internal key,
-    used as the tie-breaker in ORDER BY. identifier_attribute and
+    view is the database view to query. primary_key_column is EA's internal key
+    (Object_ID): relationship queries join it to t_connector's Start/End columns, and
+    a stereotypeSearch uses it as the ORDER BY tie-breaker. identifier_attribute and
     description_attribute are looked up once at load time, so code reads them
     directly instead of searching the attribute list. identifier_prefix and
     identifier_aliases drive identifier_resolver.
@@ -100,7 +101,7 @@ class Operator:
 
 @dataclass(frozen=True)
 class QueryType:
-    """One query type from intents.json (stereotypeSearch, describeStereotype).
+    """One query type from intents.json (stereotypeSearch, describeStereotype, relationship).
 
     fields is the raw field spec ({"source": {"required": true, ...}, ...}); the
     properties below derive the allowed and required field names from it.
@@ -161,19 +162,18 @@ class Metadata:
     """Everything loaded from the metadata files, as one object.
 
     Passed to almost every function as `md`, so signatures take one parameter
-    instead of five, and tests can pass a modified copy. versions holds each file's
+    instead of five, and a caller can pass a modified copy. versions holds each file's
     "version" value; check_metadata prints it.
 
-    paths_by_pair and default_path hold the same CanonicalPath objects as paths,
-    grouped by (source, target), so the planner can go straight from the two
-    stereotypes in a question to their routes. Built by index_paths.
+    default_path holds the same CanonicalPath objects as paths, keyed by (source,
+    target), so the planner can go straight from the two stereotypes in a question to
+    their default route. Built by index_paths.
     """
     stereotypes: dict[str, Stereotype]
     operators: dict[str, Operator]
     query_types: dict[str, QueryType]
     relationships: dict[str, Relationship]
     paths: dict[str, CanonicalPath]
-    paths_by_pair: dict[tuple[str, str], tuple[CanonicalPath, ...]]  # (source, target) -> every route for the pair
     default_path: dict[tuple[str, str], CanonicalPath]  # (source, target) -> the pair's default route
     versions: dict[str, str]
 
@@ -181,29 +181,27 @@ class Metadata:
 # ---------------------------------------------------------------- loading
 
 
-@lru_cache(maxsize=None)
+@cache
 def load_metadata(metadata_dir: str | None = None) -> Metadata:
     """Read, check and build all metadata.
 
-    metadata_dir defaults to the project's metadata/ folder; tests and
-    check_metadata can point it elsewhere. With @lru_cache enabled (the decorator
-    line above), files are read once per directory and every later call returns the
-    same object; tests rely on this (cache_clear, test_metadata_is_cached). Call this
-    once at service startup so a bad file stops the service at boot rather than on
-    the first user's question.
+    metadata_dir defaults to the project's metadata/ folder; check_metadata can
+    point it elsewhere. @cache reads the files once per directory, and every later
+    call returns the same object (call load_metadata.cache_clear() to read the files
+    again). Call this once at service startup, so a bad file stops the
+    service at boot rather than on the first user's question.
     """
     directory = Path(metadata_dir) if metadata_dir else DEFAULT_METADATA_DIR
     files = {name: _read_json(directory / name) for name in FILES}
     check_metadata_files(files)
     paths = _build_paths(files["canonical_paths.json"])
-    paths_by_pair, default_path = index_paths(paths)
+    default_path = index_paths(paths)
     return Metadata(
         stereotypes=_build_stereotypes(files["stereotypes.json"]),
         operators=_build_operators(files["operators.json"]),
         query_types=_build_query_types(files["intents.json"]),
         relationships=_build_relationships(files["relationships.json"]),
         paths=paths,
-        paths_by_pair=paths_by_pair,
         default_path=default_path,
         versions={name: str(data.get("version", "unknown")) for name, data in files.items()},
     )
@@ -316,20 +314,11 @@ def _build_paths(data: dict[str, Any]) -> dict[str, CanonicalPath]:
     }
 
 
-def index_paths(
-    paths: dict[str, CanonicalPath],
-) -> tuple[dict[tuple[str, str], tuple[CanonicalPath, ...]], dict[tuple[str, str], CanonicalPath]]:
-    """Group the paths by (source, target): every route per pair, and the pair's default route.
+def index_paths(paths: dict[str, CanonicalPath]) -> dict[tuple[str, str], CanonicalPath]:
+    """Key each pair's default route by (source, target).
 
-    Paths keep the order they have in canonical_paths.json. metadata_checks has
-    already made sure each pair has exactly one default. Public so tests can build
-    a Metadata with their own paths.
+    metadata_checks has already made sure each pair has exactly one default. Other
+    routes stay in Metadata.paths but are not used by the planner for now. Public so
+    a Metadata can be built with other paths.
     """
-    grouped: dict[tuple[str, str], list[CanonicalPath]] = {}
-    default: dict[tuple[str, str], CanonicalPath] = {}
-    for path in paths.values():
-        pair = (path.source, path.target)
-        grouped.setdefault(pair, []).append(path)
-        if path.is_default:
-            default[pair] = path
-    return {pair: tuple(routes) for pair, routes in grouped.items()}, default
+    return {(path.source, path.target): path for path in paths.values() if path.is_default}

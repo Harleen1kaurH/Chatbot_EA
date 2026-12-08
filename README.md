@@ -8,9 +8,9 @@ A natural-language assistant for Functional Analysts. It turns questions about r
 
 Phase 1, Part 1: metadata, intent contract, identifier resolver and SQL builder for single-stereotype lookups and searches.
 
-Relationship (traceability) queries: `relationships.json`, `canonical_paths.json`, the route planner and the relationship SQL builder for the six current stereotypes. The route from the source to the target uses INNER joins (every row must reach the target), following only connectors of the relationship's `connectorType`. Only the stereotypes the question asks for are shown: the source and the target with their TAG (the target also with its DESCRIPTION), and each `include`. Stereotypes the route only passes through are joined but not shown, and the query uses `SELECT DISTINCT`, so two links that differ only in a hidden stereotype give one row. Extra fields are asked for with `include`, one entry per stereotype on the route, e.g. `"include": [{"stereotype": "USTP", "columns": ["DESCRIPTION"]}]` (an entry with no `columns` adds the description). Relationships have no `columns` field. An include can also be a stereotype beyond the source or the target on the same approved route (e.g. DATA for "the SREQs of USTP7 and their data"): it is LEFT-joined, so a row is kept with NULLs when nothing is linked. The connector and the view are joined together in brackets, `LEFT JOIN (t_connector c JOIN [DATA] s ON ...) ON ...`, so a connector to another kind of object can't match on its own. Columns follow the line, outer end to outer end. `target` is optional when there is an `include`: "Show SREQ-85 and connecting UCs and PROCs" has source SREQ, no target and `include` UC and PROC, so every join is a LEFT join and SREQ-85 always appears; the source then also gets its DESCRIPTION. Set `target` only when rows must reach it ("Which UCs are connected to SREQ-85?"). Filters and anchors on included stereotypes outside the route are planned but not built yet, and are rejected.
+Relationship (traceability) queries: `relationships.json`, `canonical_paths.json`, the route planner and the relationship SQL builder for the six current stereotypes. The route from the source to the target uses INNER joins (every row must reach the target), following only connectors of the relationship's `connectorType`. Only the stereotypes the question asks for are shown: the source and the target with their TAG (the target also with its DESCRIPTION), and each `include`. Stereotypes the route only passes through are joined but not shown, and the query uses `SELECT DISTINCT`, so two links that differ only in a hidden stereotype give one row. Extra fields are asked for with `include`, one entry per stereotype on the route, e.g. `"include": [{"stereotype": "USTP", "columns": ["DESCRIPTION"]}]` (an entry with no `columns` adds the description). Relationships have no `columns` field. An include can also be a stereotype beyond the source or the target on the same approved route (e.g. DATA for "the SREQs of USTP7 and their data"): it is LEFT-joined, so a row is kept with NULLs when nothing is linked. The connector and the view are joined together in brackets, `LEFT JOIN (t_connector c JOIN [DATA] s ON ...) ON ...`, so a connector to another kind of object can't match on its own. Columns follow the line, outer end to outer end. `target` is optional when there is an `include`: "Show SREQ-85 and connecting UCs and PROCs" has source SREQ, no target and `include` UC and PROC, so every join is a LEFT join and SREQ-85 always appears; the source then also gets its DESCRIPTION. Set `target` only when rows must reach it ("Which UCs are connected to SREQ-85?"). Every filter goes in `WHERE` and keeps only the rows that match, whether its stereotype is on the route or an include outside it: "the data of SREQ-85 and its use cases whose status is Complete" returns only the rows whose use case is Complete (a row whose use case isn't Complete, or that has no use case at all, is dropped). Every filtered stereotype is shown, with its TAG and the field it filters on (the description for a text search that names no field): it is added to `include` automatically unless the question already lists it there, and outside the route it is placed like any include. So a filter can be on any stereotype linked to the route, and a stereotype in the middle of the route is shown when it is filtered. Parameters are numbered in the order they appear in the SQL text. An anchor is always on the source or the target, never on an included stereotype. There is no `via`: the route is always the default one for the pair (non-default routes in `canonical_paths.json` are kept but not used).
 
-Intent extraction works with a local Ollama model for trying things out; the production LLM is not chosen yet and plugs in the same way. There is no database access, so the output is SQL to review and run in SSMS.
+Neither the LLM nor the database is connected. `src/chatbot/connections.py` holds two stubs, `query_llm` and `run_sql`, that raise `NotImplementedError` until they are filled in; nothing calls them yet. The output today is SQL to review and run in SSMS.
 
 Not built yet: `glossary.json`, SQL execution, a result formatter (merged cells for repeated values), and the integration into the host chatbot.
 
@@ -23,7 +23,7 @@ question ──► intent_extraction ──► raw intent (dict) ──► inten
                metadata)
 ```
 
-1. **Extract**: the LLM gets a prompt generated from the metadata and returns an intent JSON. With Ollama, a JSON Schema also forces the reply into a valid shape.
+1. **Extract**: the LLM gets a prompt generated from the metadata and returns an intent JSON. If the LLM supports structured output, a JSON Schema can also force the reply into a valid shape.
 2. **Validate**: `intent.py` checks the intent against the metadata and rejects anything invalid with a clear message. The LLM's output is never trusted.
 3. **Plan** (relationship questions only): `planner.py` picks the approved route from `canonical_paths.json` and works out the direction of every hop.
 4. **Build**: `sql_builder.py` turns the validated intent (and plan) into parameterized T-SQL from a fixed template.
@@ -44,13 +44,12 @@ Every source file starts with a header explaining what it does, how and why, and
 | `src/chatbot/check_metadata.py` | Pre-deploy command that runs the metadata checks without starting the chatbot. |
 | `src/chatbot/intent.py` | The intent contract. Checks a raw intent and turns it into frozen typed objects, or rejects it with a clear message. |
 | `src/chatbot/identifier_resolver.py` | `SREQ 123`, `SREQ-0123`, `123` → `SREQ123`. |
-| `src/chatbot/planner.py` | Relationship questions: chooses the route (default, reversed, or through `via`) and the direction of each hop. |
+| `src/chatbot/planner.py` | Relationship questions: chooses the route (the default for the pair, walked forward or reversed), the direction of each hop, and where the includes and filtered stereotypes outside the route go (before the source or after the target). |
 | `src/chatbot/sql_builder.py` | Builds parameterized T-SQL plus a readable copy for review; relationship queries join through `t_connector`. |
 | `src/chatbot/describe.py` | Answers "what columns does X have" from metadata, with business names only. |
 | `src/chatbot/intent_extraction.py` | Builds the LLM prompt from metadata and parses the LLM's reply. The LLM is passed in as a function. |
-| `src/chatbot/intent_schema.py` | Generates a JSON Schema for intents from metadata. Optional: only useful if the LLM supports structured output (Ollama does). |
-| `src/chatbot/ollama_client.py` | Calls a local Ollama model as the LLM (schema-constrained, temperature 0). |
-| `src/chatbot/ask.py` | Command-line tool: ask a question, see the intent and the SQL. |
+| `src/chatbot/intent_schema.py` | Generates a JSON Schema for intents from metadata. Optional: only useful if the LLM supports structured output. |
+| `src/chatbot/connections.py` | Stubs for the outside systems, not connected yet: `query_llm(system_prompt, question)` and `run_sql(query)`. |
 | `src/chatbot/pipeline.py` | `handle_intent(intent)` and `handle_question(question, llm)`. |
 | `src/chatbot/errors.py` | The error types (see [Errors](#errors)). |
 
@@ -119,7 +118,7 @@ Each query type lists its `fields`, each with `"required": true/false`. These ar
 - a `stereotypeSearch` has both `anchor` and `filters`, or neither;
 - `columns` is empty or lists an attribute twice;
 - an operator is used on the wrong data type, or `EQUALS` has no attribute;
-- a value has the wrong shape (a list for `EQUALS`, a string for `CONTAINS_*`), is empty, has more than 20 values or a value over 500 characters;
+- a value has the wrong shape (a list for `EQUALS`, a string for `CONTAINS_*`), is empty, or has a value over 500 characters;
 - a number attribute gets a value that isn't digits only;
 - the identifier can't be resolved, or belongs to a different stereotype.
 
@@ -197,25 +196,9 @@ q = handle_intent({"queryType": "stereotypeSearch", "source": "SREQ", "anchor": 
 print(q.readable_sql)   # for review; the application runs q.sql with q.params
 ```
 
-### Asking questions through Ollama
-
-Ollama runs the LLM on your own machine; nothing leaves it.
-
-```
-ollama pull qwen2.5:7b                      # once; any instruction-following model works
-PYTHONPATH=src python3 -m chatbot.ask "What is SREQ 123?"
-PYTHONPATH=src python3 -m chatbot.ask --model llama3.1:8b "Give me use cases which contain DOB"
-PYTHONPATH=src python3 -m chatbot.ask --show-prompt    # see exactly what the LLM is told
-```
-
-It prints the intent the LLM produced, then the SQL (or the attribute list). If the intent breaks a rule, it says why and builds no SQL. Defaults can be set with `OLLAMA_MODEL`, `OLLAMA_HOST` and `OLLAMA_NUM_CTX` (the context window, 16384 tokens by default; Ollama's own default is too small for the prompt and would silently cut off its start, where the rules are).
-
-
-`ask.py` calls `extract_intent` and `handle_intent` separately (instead of `handle_question`) so it can print the intent in between. That shows whether a wrong answer comes from the LLM or from later in the pipeline.
-
 ### Why `PYTHONPATH=src`
 
-Python only finds the package if `src/` is on its search path. To drop `PYTHONPATH`, add a `[build-system]` section (and optionally `[project.scripts]` entries for `ask` and `check_metadata`) to `pyproject.toml` and run `pip install -e .` once.
+Python only finds the package if `src/` is on its search path. To drop `PYTHONPATH`, add a `[build-system]` section (and optionally a `[project.scripts]` entry for `check_metadata`) to `pyproject.toml` and run `pip install -e .` once.
 
 ## Deployment notes
 
@@ -226,7 +209,7 @@ The service will run 24/7 inside the host chatbot and be updated rarely.
 - **Restart after changing metadata.** It is read once and cached for the life of the process.
 - **Structured output is optional.** If the production LLM supports a JSON-schema option, pass it `build_intent_schema(md)`. If not, `intent.py` still validates every reply.
 - **Concurrency.** The pipeline shares nothing that changes between requests (metadata is frozen and read-only), so parallel requests are safe. To plan for:
-  - `ollama_client.py` uses blocking `urllib`. In an async host (asyncio / FastAPI `async def`), run the LLM call in a worker thread, or one slow answer blocks every user.
+  - If `query_llm` or `run_sql` is written with a blocking client, run it in a worker thread in an async host (asyncio / FastAPI `async def`), or one slow answer blocks every user.
   - The LLM is the bottleneck. Find out how many parallel requests the production LLM accepts and how fast it answers.
   - When SQL execution is added: a connection pool, a query timeout and row limit, and the planned read-only login.
 

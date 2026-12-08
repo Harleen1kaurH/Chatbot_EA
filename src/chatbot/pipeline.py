@@ -1,7 +1,7 @@
 """Entry points that connect the pieces.
 
-    handle_intent(intent_dict)      Phase 1: hand-written intent -> SQL or describe result
-    handle_question(question, llm)  Phase 4: question -> LLM -> intent -> SQL or describe result
+    handle_intent(intent_dict)      intent (from the LLM or written by hand) -> SQL or describe result
+    handle_question(question, llm)  question -> LLM -> intent -> SQL or describe result
 
 What: the two functions callers use. Each step lives in its own module; this
 file only calls them in order:
@@ -10,13 +10,13 @@ file only calls them in order:
 
 How: metadata is loaded once (cached) unless the caller passes its own copy.
 
-Why: keeps the order of steps in one place, so the chatbot integration, the
-CLI (ask.py) and the tests all run exactly the same pipeline.
+Why: keeps the order of steps in one place, so every caller runs exactly the
+same pipeline.
 """
 
 from __future__ import annotations
 
-from typing import Any, Union
+from typing import Any
 
 from .describe import DescribeResult, describe_stereotype
 from .intent import DescribeStereotypeIntent, RelationshipIntent, parse_intent
@@ -25,7 +25,7 @@ from .metadata_loader import Metadata, load_metadata
 from .planner import plan_route
 from .sql_builder import BuiltQuery, build_relationship_sql, build_sql
 
-Result = Union[BuiltQuery, DescribeResult]
+Result = BuiltQuery | DescribeResult  # what both entry points return
 
 
 def handle_intent(raw_intent: Any, metadata: Metadata | None = None) -> Result:
@@ -33,8 +33,8 @@ def handle_intent(raw_intent: Any, metadata: Metadata | None = None) -> Result:
 
     raw_intent is a plain dict, from the LLM or written by hand. parse_intent checks
     it against the metadata and raises IntentError if anything is wrong, so no SQL
-    is ever built from an invalid intent. Pass `metadata` to use a specific copy
-    (tests do this); otherwise the cached default is used.
+    is ever built from an invalid intent. Pass `metadata` to use a specific copy;
+    otherwise the cached default is used.
     """
     md = metadata or load_metadata()
     intent = parse_intent(raw_intent, md)
@@ -49,8 +49,8 @@ def handle_question(question: str, llm: LLMCall, metadata: Metadata | None = Non
     """Answer an analyst's question end to end: question -> LLM -> intent -> SQL.
 
     `llm` is any function (system_prompt, question) -> reply text, so the production
-    LLM, Ollama, or a test fake can be plugged in. The LLM's reply is never
-    trusted: it goes through handle_intent, which validates it before building SQL.
+    LLM (connections.query_llm, once connected) can be plugged in. The LLM's reply is
+    never trusted: it goes through handle_intent, which validates it before building SQL.
     Raises IntentExtractionError (bad reply) or IntentError (invalid intent).
     """
     md = metadata or load_metadata()

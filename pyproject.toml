@@ -1,0 +1,6 @@
+[project]
+name = "chatbot"
+version = "0.1.0"
+description = "Natural-language questions over Enterprise Architect data, answered with metadata-driven SQL."
+requires-python = ">=3.10"
+dependencies = []

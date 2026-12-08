@@ -27,8 +27,8 @@ from .errors import MetadataError
 
 DATA_TYPES = {"text", "number", "datetime", "flag"}
 OPERAND_COUNTS = {"ONE", "MANY"}
-# Query types that have code behind them. "relationship" is listed so intents.json can
-# describe it, but parse_intent rejects it until the planner and SQL builder exist.
+# Query types that have code behind them (parse_intent has a branch for each). intents.json
+# must describe exactly these.
 QUERY_TYPES = {"stereotypeSearch", "describeStereotype", "relationship"}
 
 _ATTRIBUTE_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
@@ -163,16 +163,17 @@ def _check_stereotypes(data: dict[str, Any]) -> None:
 def _check_attribute(a: Any, index: int, where: str) -> dict[str, Any]:
     """Check one attribute entry and return it.
 
-    The name must be UPPER_SNAKE_CASE because sql_builder writes it unquoted as
-    "AS <name>". The column may not contain "]" because columns are written inside
-    [...]. dataType must be one the code understands (text, number, datetime, flag).
+    The name must be UPPER_SNAKE_CASE because sql_builder writes it unquoted in a
+    column alias ("AS STATUS", "AS DATA_STATUS"). The column may not contain "]"
+    because columns are written inside [...]. dataType must be one the code
+    understands (text, number, datetime, flag).
     """
     awhere = f"{where}: attributes[{index}]"
     if not isinstance(a, dict):
         raise MetadataError(f"{awhere}: must be an object")
     name = _require(a, "name", str, awhere)
     awhere = f"{where}: attribute {name}"
-    # The name is written into SQL as "AS <name>" without quoting, so only safe characters are allowed.
+    # The name is written into SQL in an unquoted alias ("AS DATA_STATUS"), so only safe characters are allowed.
     if not _ATTRIBUTE_NAME.match(name):
         raise MetadataError(f"{awhere}: name must be UPPER_SNAKE_CASE")
     if name == UNSUPPORTED_NAME:
